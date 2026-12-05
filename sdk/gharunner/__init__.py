@@ -289,37 +289,32 @@ class Orchestrator:
                f' && echo "artifact: $(cd "$(dirname {shlex.quote(dest)})" && pwd)/$(basename {shlex.quote(dest)})"')
         return self.run(child, shell=cmd, timeout=timeout)
 
-    # ---- large files: ghcr / OCI (ORAS) and GitHub releases ----
+    # ---- large files: ghcr / OCI (pure-python, no oras) and GitHub releases ----
     #
-    # THE RELAY IS ONLY FOR SMALL FILES. For buckets, images, multi-hundred-MB blobs, push from the
-    # runner to a registry (ghcr) or a release, and pull on the other side. ORAS carries arbitrary
-    # files as OCI artifacts; these helpers add retry + concurrency-friendly flags.
+    # We do NOT shell out to oras. The runner runs `python -m gharunner.oci` (this package, shipped to
+    # it) which speaks the OCI Distribution API over httpx with retries. `pip install httpx` once.
 
-    def push_oci(self, child: Child, local_path: str, ref: str, *, retries: int = 3,
-                 timeout: int = 3600) -> JobResult:
-        """Push a file/dir from the runner to an OCI registry (ghcr.io/...) as an ORAS artifact.
+    def push_oci(self, child: Child, local_path: str, ref: str, *, token: str,
+                 user: str = "x-access-token", timeout: int = 3600) -> JobResult:
+        """Push a file FROM the runner to an OCI registry (ghcr) with pure-python retries (no oras).
 
-        The runner must be logged in (docker login ghcr.io or `oras login`); on a GitHub runner the
-        GITHUB_TOKEN can authenticate ghcr with the workflow's package write permission.
+        `token` is the registry password (a GitHub token for ghcr). The gharunner package must be on the
+        runner: pass it in the workspace, or set PYTHONPATH; this helper assumes `python -m gharunner.oci`
+        is importable (ship the sdk with put_workspace to e.g. `sdk/` and run with PYTHONPATH=sdk).
         """
-        # `oras push` uploads blobs concurrently; wrap with a simple retry loop.
-        cmd = (
-            f'for i in $(seq 1 {retries}); do '
-            f'oras push {shlex.quote(ref)} {shlex.quote(local_path)} && break || '
-            f'{{ echo "oras push attempt $i failed"; sleep $((i*5)); }}; done'
-            f' && echo "uploaded: {ref}"'
-        )
-        return self.run(child, shell=cmd, timeout=timeout)
+        cmd = (f'python3 -m gharunner.oci push {shlex.quote(ref)} {shlex.quote(local_path)} '
+               f'--user {shlex.quote(user)} --password "$GH_TOKEN"')
+        return self.run(child, shell=cmd, timeout=timeout, env={"GH_TOKEN": token})
 
-    def pull_oci(self, child: Child, ref: str, dest: str, *, retries: int = 3,
-                 timeout: int = 3600) -> JobResult:
-        """Pull an OCI artifact (ORAS) on the runner into dest."""
-        cmd = (
-            f'mkdir -p {shlex.quote(dest)} && for i in $(seq 1 {retries}); do '
-            f'(cd {shlex.quote(dest)} && oras pull {shlex.quote(ref)}) && break || '
-            f'{{ echo "oras pull attempt $i failed"; sleep $((i*5)); }}; done'
-        )
-        return self.run(child, shell=cmd, timeout=timeout)
+    def pull_oci(self, child: Child, ref: str, dest: str, *, token: str,
+                 expect_sha256: str = "", user: str = "x-access-token", timeout: int = 3600) -> JobResult:
+        """Pull an OCI artifact ON the runner (into dest) with pure-python retries (no oras)."""
+        cmd = (f'python3 -m gharunner.oci pull {shlex.quote(ref)} {shlex.quote(dest)} '
+               f'--user {shlex.quote(user)} --password "$GH_TOKEN"'
+               + (f' --expect-sha256 {shlex.quote(expect_sha256)}' if expect_sha256 else ""))
+        return self.run(child, shell=cmd, timeout=timeout, env={"GH_TOKEN": token})
+
+    # ---- GitHub releases (medium files) ----
 
     def push_release(self, child: Child, local_path: str, tag: str, *, repo: str = "",
                      timeout: int = 1800) -> JobResult:
