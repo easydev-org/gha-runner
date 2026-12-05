@@ -22,6 +22,7 @@ on:
 
 permissions:
   contents: read
+  packages: write   # a child may push/pull OCI artifacts on ghcr (large-file path)
 
 jobs:
   console:
