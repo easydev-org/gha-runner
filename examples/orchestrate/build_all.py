@@ -79,19 +79,29 @@ def main() -> int:
         arts = ", ".join(f"{a.local} ({a.bytes}B {a.sha256[:12]})" for a in res.artifacts)
         print(f"[{t}] ok  {res.results}  artifacts: {arts}")
         built[t] = res
+
+    # 4. package the collected artifacts LOCALLY on the orchestrator (they are already here - no need
+    #    to re-run anything on a runner; that is the point of collecting them over the agent).
+    import glob, tarfile
+    if built:
+        os.makedirs("dist", exist_ok=True)
+        arc = os.path.join("dist", "ghactrl-agents.tar.gz")
+        with tarfile.open(arc, "w:gz") as t:
+            for f in glob.glob("artifacts/*/*"):
+                if os.path.isfile(f):
+                    t.add(f, arcname=os.path.basename(f))
+        print("package:", arc, os.path.getsize(arc), "bytes")
+
+    # 5. finish every child that did its work -> each runner's job ends SUCCESS (agent exits 0).
+    #    Children that never came up are cancelled.
+    for t, c in children.items():
         try:
-            o.finish(c)   # end this runner cleanly (job = success)
+            if t in built:
+                o.finish(c)
+            else:
+                o.cancel(c)
         except Exception as e:
-            print(f"[{t}] finish: {e}")
-
-    # 4. dependency: package on ubuntu, but only after a build finished (barrier via run_after)
-    darwin = children["macos-latest"]
-    if "macos-latest" in built:
-        pkg = o.run_after(children["ubuntu-latest"], deps=[darwin], script=PACKAGE, timeout=300)
-        print("package:", pkg.results, [a.local for a in pkg.artifacts])
-
-    # 5. any child we never finished (never came up) is cancelled; finished ones already ended success
-    o.cancel_all()
+            print(f"[{t}] end: {e}")
 
     n_ok = len(built)
     print(f"built {n_ok}/{len(TARGETS)}")

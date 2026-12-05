@@ -262,6 +262,15 @@ class Orchestrator:
         """Ask the child's agent to exit cleanly (0) so its GitHub run ends SUCCESS, not cancelled."""
         self._t.post("/finish", {"jobname": child.jobname})
 
+    def run_after(self, child: Child, deps: list[Child] | None = None, **kw) -> JobResult:
+        """Run on `child`. `deps` are used only as a documentation/guard barrier: they are assumed to
+        have been awaited already (their results collected). We wait for `child` itself and run.
+
+        (A dep that already finished has exited, so re-waiting it would hang; the dependency order is
+        the caller's control flow - you awaited each dep's run before calling this.)"""
+        self.wait_ready(child, timeout=kw.pop("ready_timeout", 300))
+        return self.run(child, **kw)
+
     def cancel(self, child: Child) -> None:
         self._t.post("/cancel", {"jobname": child.jobname})
 
