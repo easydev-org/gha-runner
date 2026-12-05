@@ -67,9 +67,11 @@ class Child:
 @dataclass
 class Artifact:
     remote: str
-    local: str
-    bytes: int
-    sha256: str
+    local: str = ""
+    bytes: int = 0
+    sha256: str = ""
+    skipped: bool = False   # too big for the relay; push to ghcr/a release instead
+    note: str = ""
 
 
 @dataclass
@@ -79,7 +81,8 @@ class JobResult:
     output: list[str] = field(default_factory=list)
     results: list[str] = field(default_factory=list)
     stages: list[str] = field(default_factory=list)
-    artifacts: list[Artifact] = field(default_factory=list)
+    artifacts: list[Artifact] = field(default_factory=list)  # small files pulled over the relay
+    uploaded: list[str] = field(default_factory=list)        # large files the job pushed (ghcr/release)
     error: str = ""
 
     @property
@@ -101,6 +104,7 @@ class JobResult:
             results=r.get("results") or [],
             stages=r.get("stages") or [],
             artifacts=arts,
+            uploaded=r.get("uploaded") or [],
             error=d.get("error", ""),
         )
 
@@ -283,6 +287,61 @@ class Orchestrator:
                f' && echo "artifact: $(cd "$(dirname {shlex.quote(dest)})" && pwd)/$(basename {shlex.quote(dest)})"')
         return self.run(child, shell=cmd, timeout=timeout)
 
+    # ---- large files: ghcr / OCI (ORAS) and GitHub releases ----
+    #
+    # THE RELAY IS ONLY FOR SMALL FILES. For buckets, images, multi-hundred-MB blobs, push from the
+    # runner to a registry (ghcr) or a release, and pull on the other side. ORAS carries arbitrary
+    # files as OCI artifacts; these helpers add retry + concurrency-friendly flags.
+
+    def push_oci(self, child: Child, local_path: str, ref: str, *, retries: int = 3,
+                 timeout: int = 3600) -> JobResult:
+        """Push a file/dir from the runner to an OCI registry (ghcr.io/...) as an ORAS artifact.
+
+        The runner must be logged in (docker login ghcr.io or `oras login`); on a GitHub runner the
+        GITHUB_TOKEN can authenticate ghcr with the workflow's package write permission.
+        """
+        # `oras push` uploads blobs concurrently; wrap with a simple retry loop.
+        cmd = (
+            f'for i in $(seq 1 {retries}); do '
+            f'oras push {shlex.quote(ref)} {shlex.quote(local_path)} && break || '
+            f'{{ echo "oras push attempt $i failed"; sleep $((i*5)); }}; done'
+            f' && echo "uploaded: {ref}"'
+        )
+        return self.run(child, shell=cmd, timeout=timeout)
+
+    def pull_oci(self, child: Child, ref: str, dest: str, *, retries: int = 3,
+                 timeout: int = 3600) -> JobResult:
+        """Pull an OCI artifact (ORAS) on the runner into dest."""
+        cmd = (
+            f'mkdir -p {shlex.quote(dest)} && for i in $(seq 1 {retries}); do '
+            f'(cd {shlex.quote(dest)} && oras pull {shlex.quote(ref)}) && break || '
+            f'{{ echo "oras pull attempt $i failed"; sleep $((i*5)); }}; done'
+        )
+        return self.run(child, shell=cmd, timeout=timeout)
+
+    def push_release(self, child: Child, local_path: str, tag: str, *, repo: str = "",
+                     timeout: int = 1800) -> JobResult:
+        """Upload a file from the runner to a GitHub release (created if missing). Medium files.
+
+        Uses `gh release upload`; the runner's GITHUB_TOKEN needs contents:write. Prints
+        'uploaded: <repo>/releases/download/<tag>/<name>' for the puller.
+        """
+        r = repo or "$GITHUB_REPOSITORY"
+        name = os.path.basename(local_path)
+        cmd = (
+            f'(gh release view {shlex.quote(tag)} -R {r} >/dev/null 2>&1 || '
+            f'gh release create {shlex.quote(tag)} -R {r} --notes "gharunner artifact") && '
+            f'gh release upload {shlex.quote(tag)} {shlex.quote(local_path)} -R {r} --clobber'
+            f' && echo "uploaded: https://github.com/{r}/releases/download/{tag}/{name}"'
+        )
+        return self.run(child, shell=cmd, timeout=timeout)
+
+    def pull_release(self, child: Child, repo: str, tag: str, name: str, dest: str,
+                     timeout: int = 1800) -> JobResult:
+        """Download one release asset on the runner."""
+        url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+        return self.download(child, url, dest, timeout=timeout)
+
 
 # ============================ ASYNC API ============================
 
@@ -322,6 +381,18 @@ class AsyncChild:
 
     async def download(self, url: str, dest: str, **kw) -> JobResult:
         return await self._o._run(lambda: self._o._sync.download(self._c, url, dest, **kw))
+
+    async def push_oci(self, local_path: str, ref: str, **kw) -> JobResult:
+        return await self._o._run(lambda: self._o._sync.push_oci(self._c, local_path, ref, **kw))
+
+    async def pull_oci(self, ref: str, dest: str, **kw) -> JobResult:
+        return await self._o._run(lambda: self._o._sync.pull_oci(self._c, ref, dest, **kw))
+
+    async def push_release(self, local_path: str, tag: str, **kw) -> JobResult:
+        return await self._o._run(lambda: self._o._sync.push_release(self._c, local_path, tag, **kw))
+
+    async def pull_release(self, repo: str, tag: str, name: str, dest: str, **kw) -> JobResult:
+        return await self._o._run(lambda: self._o._sync.pull_release(self._c, repo, tag, name, dest, **kw))
 
     async def cancel(self) -> None:
         await self._o._run(self._o._sync.cancel, self._c)
