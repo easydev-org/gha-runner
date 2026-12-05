@@ -22,8 +22,9 @@ async def one(o: AsyncOrchestrator, target: str, ws: Workspace):
     # 1. put the whole folder on the runner under "ws/"
     n = await c.put_workspace(ws, dest="ws")
     print(f"[{target}] uploaded {n} files")
-    # 2. (optional) pull an image from ghcr before compose
-    await c.pull_image("ghcr.io/easydev-org/some-tool:latest")
+    # 2. pull a public image (demonstrates the registry helper; a real ghcr image needs login)
+    pull = await c.pull_image("alpine:3.20")
+    print(f"[{target}] pull_image exit={pull.exit}")
     # 3. bring the compose environment up on the runner
     up = await c.docker_compose_up("ws", build=True, detach=True)
     print(f"[{target}] compose up exit={up.exit}")

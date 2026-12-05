@@ -9,6 +9,7 @@ configs), run a job (shell / whole script / docker compose up), pull artifacts b
 and cancel children (release runners).
 
     import asyncio
+import functools
     from gharunner import AsyncOrchestrator, Workspace
 
     async def main():
@@ -35,6 +36,7 @@ Docker and registries are just commands run on the child through the same agent:
 from __future__ import annotations
 
 import asyncio
+import functools
 import base64
 import io
 import json
@@ -417,7 +419,7 @@ class AsyncOrchestrator:
 
     async def _run(self, fn, *a, **kw):
         # Run one blocking control call off the event loop.
-        return await asyncio.get_event_loop().run_in_executor(None, lambda: fn(*a, **kw))
+        return await asyncio.get_running_loop().run_in_executor(None, functools.partial(fn, *a, **kw))
 
     async def info(self) -> dict: return await self._run(self._sync.info)
     async def agents(self) -> list[dict]: return await self._run(self._sync.agents)
