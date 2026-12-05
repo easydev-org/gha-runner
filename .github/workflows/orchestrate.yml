@@ -13,12 +13,22 @@ on:
         type: string
         default: examples/orchestrate/build_all.py
       mode:
-        description: public address source - quick (cloudflared quick tunnel) or relay (fixed -public)
+        description: where the relay lives - quick (embedded+tunnel) or external (a shared ghactrl-server)
         required: false
         type: string
         default: quick
       public:
-        description: for mode=relay, the fixed wss://.../ws children dial
+        description: for mode=external, the shared server's wss://.../ws
+        required: false
+        type: string
+        default: ''
+      relay_base:
+        description: for mode=external, the shared server's http base (https://relay.example.com)
+        required: false
+        type: string
+        default: ''
+      opkey:
+        description: for mode=external, the shared server's operator key
         required: false
         type: string
         default: '' 
@@ -60,17 +70,18 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/sdk
           MODE: ${{ inputs.mode }}
           PUBLIC: ${{ inputs.public }}
+          RELAY_BASE: ${{ inputs.relay_base }}
+          OPKEY: ${{ inputs.opkey }}
         run: |
           set -euo pipefail
           # start the daemon; it prints GHA_CONTROL=<url> and keeps running
           # quick mode: random cloudflared tunnel (no account). relay mode: fixed -public address
           # fronted by your own proxy/tunnel; the embedded relay binds -relay <addr>.
           extra=()
-          if [ "$MODE" = relay ]; then
-            extra=( -mode relay -relay 127.0.0.1:8080 -public "$PUBLIC" )
-          else
-            extra=( -mode quick )
-          fi
+          case "$MODE" in
+            external) extra=( -mode external -relay-base "$RELAY_BASE" -public "$PUBLIC" -opkey "$OPKEY" ) ;;
+            *)        extra=( -mode quick ) ;;
+          esac
           /tmp/orchd -repo "$GITHUB_REPOSITORY" -workflow console-child.yml -ref "$GITHUB_REF_NAME" \
             -token "$GITHUB_TOKEN" -cloudflared /tmp/cloudflared -control 127.0.0.1:0 "${extra[@]}" \
             > /tmp/orchd.out 2>&1 &
