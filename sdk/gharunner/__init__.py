@@ -1,41 +1,57 @@
 """gharunner - drive the gha-runner orchestration daemon (orchd) from Python.
 
-The daemon owns the relay + cloudflared tunnel + GitHub dispatch; this SDK is a thin HTTP client over
-its loopback control API. You spawn child runners, wait for them, run staged jobs on each, collect the
-files they produce, and cancel them - all in Python.
+The daemon (orchd) owns the relay + tunnel + GitHub dispatch; this SDK is a thin client over its
+loopback control API. It has a SYNC API (``Orchestrator``) and a NATIVE ASYNC API
+(``AsyncOrchestrator``) with the same primitives.
 
-    from gharunner import Orchestrator
+Primitives: spawn a child runner, wait for it, put a WORKSPACE (a whole folder: scripts, compose.yaml,
+configs), run a job (shell / whole script / docker compose up), pull artifacts back over the agent,
+and cancel children (release runners).
 
-    with Orchestrator.from_env() as o:            # finds GHA_CONTROL printed by orchd
-        ubuntu  = o.spawn("ubuntu-latest")
-        windows = o.spawn("windows-latest")
-        ubuntu.wait_ready()
-        windows.wait_ready()
+    import asyncio
+    from gharunner import AsyncOrchestrator, Workspace
 
-        # phase 1 everywhere
-        o.run(ubuntu,  script=PHASE1)
-        o.run(windows, script=PHASE1)
+    async def main():
+        async with AsyncOrchestrator.from_env() as o:
+            ws = Workspace.from_dir("ci", include=["*.py", "compose.yaml", "docker/*"])
+            cs = await asyncio.gather(*[o.spawn(t) for t in
+                                        ["ubuntu-latest", "windows-latest", "macos-latest"]])
+            await asyncio.gather(*[c.wait_ready() for c in cs])
+            # each runner runs the SAME workspace; a different script per runner is just run(...) per child
+            for c in cs:
+                await c.put_workspace(ws)                 # uploads the folder to the runner
+                res = await c.run(shell="docker compose up --abort-on-container-exit", cwd="ci")
+                print(c.target, res.exit, [a.local for a in res.artifacts])
+            await o.cancel_all()
 
-        # phase 2 on ubuntu, only after windows' phase 1 finished
-        res = o.run(ubuntu, script=PHASE2, args=["windows-ok"])
+    asyncio.run(main())
 
-        for a in res.artifacts:
-            print(a.local, a.bytes, a.sha256)
-
-        o.cancel_all()                            # release every runner now
+Docker and registries are just commands run on the child through the same agent:
+  - ``await child.docker_compose_up(dir)``          -> ``docker compose up -d --build`` in that dir
+  - ``await child.download_ghcr_image(ref)``         -> ``docker pull ghcr.io/...``
+  - ``await child.download_release(url, dest)``      -> ``curl -fsSL <url> -o <dest>``
+  - artifacts the job declares (``artifact: <path>``) come back over the agent.
 """
 from __future__ import annotations
 
+import asyncio
+import base64
+import io
 import json
 import os
+import shlex
+import tarfile
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 
 
 class OrchError(RuntimeError):
     pass
 
+
+# ============================ data types ============================
 
 @dataclass
 class Child:
@@ -70,6 +86,10 @@ class JobResult:
     def ok(self) -> bool:
         return self.error == "" and self.exit == 0
 
+    @property
+    def text(self) -> str:
+        return "\n".join(self.output)
+
     @classmethod
     def from_dict(cls, d: dict) -> "JobResult":
         r = d.get("result") or d
@@ -85,82 +105,79 @@ class JobResult:
         )
 
 
-class Orchestrator:
-    def __init__(self, control_url: str):
-        self.control = control_url.rstrip("/")
+# ============================ workspace (a folder) ============================
+
+class Workspace:
+    """A folder to send to a runner: a run script plus compose.yaml, configs, data - anything.
+
+    Build it from a directory (with glob includes/excludes) or from an in-memory mapping. It is uploaded
+    with ``child.put_workspace(ws, dest="...")`` which writes each file under ``dest`` on the runner.
+    """
+
+    def __init__(self, files: dict[str, bytes], root: str = ""):
+        self.files = files          # path (relative) -> bytes
+        self.root = root            # the name of the top directory (for messages)
 
     @classmethod
-    def from_env(cls) -> "Orchestrator":
-        url = os.environ.get("GHA_CONTROL")
-        if not url:
-            raise OrchError("GHA_CONTROL is not set; run this where orchd printed it")
-        return cls(url)
+    def from_dir(cls, path: str, include: list[str] | None = None,
+                 exclude: list[str] | None = None) -> "Workspace":
+        include = include or ["**/*"]
+        exclude = exclude or ["**/.git/**", "**/__pycache__/**", "**/node_modules/**", "**/.venv/**"]
+        files: dict[str, bytes] = {}
+        path = os.path.abspath(path)
+        for base, _dirs, names in os.walk(path):
+            for n in names:
+                full = os.path.join(base, n)
+                rel = os.path.relpath(full, path).replace(os.sep, "/")
+                if not _match_any(rel, include):
+                    continue
+                if _match_any(rel, exclude):
+                    continue
+                with open(full, "rb") as f:
+                    files[rel] = f.read()
+        return cls(files, root=os.path.basename(path))
 
-    def __enter__(self) -> "Orchestrator":
-        return self
+    @classmethod
+    def from_mapping(cls, files: dict[str, str | bytes]) -> "Workspace":
+        out = {k: (v.encode() if isinstance(v, str) else v) for k, v in files.items()}
+        return cls(out)
 
-    def __exit__(self, *exc):
-        # Best effort: never leave runners behind.
-        try:
-            self.cancel_all()
-        except Exception:
-            pass
+    def __len__(self) -> int:
+        return len(self.files)
 
-    # ---- control API ------------------------------------------------------------------
+    def tarball(self) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            for rel, data in self.files.items():
+                info = tarfile.TarInfo(name=rel)
+                info.size = len(data)
+                info.mode = 0o755 if rel.endswith((".sh", ".py")) else 0o644
+                t.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
 
-    def _post(self, path: str, query: dict | None = None, body: dict | None = None) -> dict:
-        url = self.control + path
-        if query:
-            url += "?" + urllib.parse.urlencode(query)
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(url, data=data, method="POST",
-                                     headers={"Content-Type": "application/json"})
-        return _read(req)
+    def as_b64_map(self) -> dict[str, str]:
+        return {k: base64.b64encode(v).decode() for k, v in self.files.items()}
 
-    def _get(self, path: str, query: dict | None = None):
-        url = self.control + path
-        if query:
-            url += "?" + urllib.parse.urlencode(query)
-        return _read(urllib.request.Request(url, method="GET"))
 
-    def info(self) -> dict:
-        return self._get("/info")
+def _match_any(rel: str, patterns: list[str]) -> bool:
+    """fnmatch with a tiny '**/' nicety: '**/*.py' also matches a top-level 'a.py'."""
+    for pat in patterns:
+        if fnmatch(rel, pat):
+            return True
+        if pat.startswith("**/") and fnmatch(rel, pat[3:]):
+            return True
+        if pat.startswith("**/" ) and pat.endswith("/**") and rel.startswith(pat[3:-3]):
+            return True
+    return False
 
-    def agents(self) -> list[dict]:
-        return self._get("/agents")
 
-    # ---- the orchestration primitives -------------------------------------------------
+# ============================ shared transport ============================
 
-    def spawn(self, target: str) -> Child:
-        """Dispatch one child runner for a label (e.g. 'ubuntu-latest'). Returns immediately."""
-        return Child.from_dict(self._post("/spawn", {"target": target}))
-
-    def wait_ready(self, child: Child, timeout: int = 300) -> Child:
-        """Block until the child's agent is online."""
-        self._post("/wait", {"jobname": child.jobname, "timeout": str(timeout)})
-        return child
-
-    def run(self, child: Child, *, shell: str = "", script: str = "", lang: str = "python3",
-            args: list[str] | None = None, timeout: int = 600) -> JobResult:
-        """Run a shell line OR a whole script on the child, wait for it, collect its artifacts."""
-        body = {"shell": shell, "script": script, "lang": lang,
-                "args": args or [], "timeout": timeout}
-        return JobResult.from_dict(self._post("/run", {"jobname": child.jobname}, body))
-
-    def cancel(self, child: Child) -> None:
-        """Cancel the child's GitHub run (release the runner now)."""
-        self._post("/cancel", {"jobname": child.jobname})
-
-    def cancel_all(self) -> None:
-        self._post("/cancel_all")
-
-    # ---- a dependency helper: run after others' phase finished -------------------------
-
-    def run_after(self, child: Child, *, deps: list["Child"], **kwargs) -> JobResult:
-        """Run on `child` only once every dep is ready (a simple barrier - real DAGs are built on this)."""
-        for d in deps:
-            self.wait_ready(d)
-        return self.run(child, **kwargs)
+def _url(control: str, path: str, query: dict | None) -> str:
+    u = control.rstrip("/") + path
+    if query:
+        u += "?" + urllib.parse.urlencode(query)
+    return u
 
 
 def _read(req: urllib.request.Request) -> dict:
@@ -170,3 +187,176 @@ def _read(req: urllib.request.Request) -> dict:
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as e:
         raise OrchError(f"{e.code}: {e.read().decode(errors='replace')}") from None
+
+
+class _Transport:
+    """Synchronous HTTP to orchd's control API. Shared by the sync and async front-ends."""
+
+    def __init__(self, control_url: str):
+        self.control = control_url.rstrip("/")
+
+    def post(self, path: str, query: dict | None = None, body: dict | None = None) -> dict:
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(_url(self.control, path, query), data=data, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        return _read(req)
+
+    def get(self, path: str, query: dict | None = None):
+        return _read(urllib.request.Request(_url(self.control, path, query), method="GET"))
+
+
+# ============================ SYNC API ============================
+
+class Orchestrator:
+    def __init__(self, control_url: str):
+        self._t = _Transport(control_url)
+
+    @classmethod
+    def from_env(cls) -> "Orchestrator":
+        url = os.environ.get("GHA_CONTROL")
+        if not url:
+            raise OrchError("GHA_CONTROL is not set; run this where orchd printed it")
+        return cls(url)
+
+    def __enter__(self): return self
+    def __exit__(self, *exc):
+        try:
+            self.cancel_all()
+        except Exception:
+            pass
+
+    # control
+    def info(self) -> dict: return self._t.get("/info")
+    def agents(self) -> list[dict]: return self._t.get("/agents")
+
+    def spawn(self, target: str) -> Child:
+        return Child.from_dict(self._t.post("/spawn", {"target": target}))
+
+    def wait_ready(self, child: Child, timeout: int = 300) -> Child:
+        self._t.post("/wait", {"jobname": child.jobname, "timeout": str(timeout)})
+        return child
+
+    def put_workspace(self, child: Child, ws: Workspace, dest: str = "") -> int:
+        """Upload a whole folder to the child. Files land under `dest` (default: the child's root)."""
+        files = {}
+        for rel, data in ws.files.items():
+            path = f"{dest.rstrip('/')}/{rel}" if dest else rel
+            files[path] = base64.b64encode(data).decode()
+        r = self._t.post("/put", {"jobname": child.jobname}, {"files": files})
+        return r.get("written", 0)
+
+    def run(self, child: Child, *, shell: str = "", script: str = "", lang: str = "python3",
+            args: list[str] | None = None, cwd: str = "", env: dict | None = None,
+            timeout: int = 600) -> JobResult:
+        body = {"shell": shell, "script": script, "lang": lang, "args": args or [],
+                "cwd": cwd, "env": [f"{k}={v}" for k, v in (env or {}).items()], "timeout": timeout}
+        return JobResult.from_dict(self._t.post("/run", {"jobname": child.jobname}, body))
+
+    def cancel(self, child: Child) -> None:
+        self._t.post("/cancel", {"jobname": child.jobname})
+
+    def cancel_all(self) -> None:
+        self._t.post("/cancel_all")
+
+    # ---- docker / registries / releases (thin wrappers, run on the child) ----
+
+    def docker_compose_up(self, child: Child, dir: str, *, build: bool = True,
+                          detach: bool = True, timeout: int = 900) -> JobResult:
+        up = "docker compose up" + (" -d" if detach else "") + (" --build" if build else "")
+        return self.run(child, shell=f"cd {shlex.quote(dir)} && {up}", timeout=timeout)
+
+    def docker_compose_down(self, child: Child, dir: str, timeout: int = 300) -> JobResult:
+        return self.run(child, shell=f"cd {shlex.quote(dir)} && docker compose down -v", timeout=timeout)
+
+    def pull_image(self, child: Child, image: str, timeout: int = 1200) -> JobResult:
+        """Pull an image from any registry (ghcr.io, docker.io, ...)."""
+        return self.run(child, shell=f"docker pull {shlex.quote(image)}", timeout=timeout)
+
+    def download(self, child: Child, url: str, dest: str, timeout: int = 1200) -> JobResult:
+        """Download a URL (a GitHub release asset, a tarball, ...) to dest on the child.
+
+        Authentication for private releases comes from the child's GITHUB_TOKEN if the URL is on
+        github.com; a plain public URL needs nothing.
+        """
+        cmd = (f'mkdir -p "$(dirname {shlex.quote(dest)})" && '
+               f'curl -fsSL --retry 3 {shlex.quote(url)} -o {shlex.quote(dest)}'
+               f' && echo "artifact: $(cd "$(dirname {shlex.quote(dest)})" && pwd)/$(basename {shlex.quote(dest)})"')
+        return self.run(child, shell=cmd, timeout=timeout)
+
+
+# ============================ ASYNC API ============================
+
+class AsyncChild:
+    """Async view over a Child; every call runs the blocking transport in a thread."""
+
+    def __init__(self, o: "AsyncOrchestrator", c: Child):
+        self._o = o
+        self._c = c
+
+    @property
+    def jobname(self) -> str: return self._c.jobname
+    @property
+    def target(self) -> str: return self._c.target
+    @property
+    def run_id(self) -> int: return self._c.run_id
+    def __repr__(self) -> str: return f"AsyncChild({self._c!r})"
+
+    async def wait_ready(self, timeout: int = 300) -> "AsyncChild":
+        await self._o._run(self._o._sync.wait_ready, self._c, timeout)
+        return self
+
+    async def put_workspace(self, ws: Workspace, dest: str = "") -> int:
+        return await self._o._run(self._o._sync.put_workspace, self._c, ws, dest)
+
+    async def run(self, **kw) -> JobResult:
+        return await self._o._run(lambda: self._o._sync.run(self._c, **kw))
+
+    async def docker_compose_up(self, dir: str, **kw) -> JobResult:
+        return await self._o._run(lambda: self._o._sync.docker_compose_up(self._c, dir, **kw))
+
+    async def docker_compose_down(self, dir: str, **kw) -> JobResult:
+        return await self._o._run(lambda: self._o._sync.docker_compose_down(self._c, dir, **kw))
+
+    async def pull_image(self, image: str, **kw) -> JobResult:
+        return await self._o._run(lambda: self._o._sync.pull_image(self._c, image, **kw))
+
+    async def download(self, url: str, dest: str, **kw) -> JobResult:
+        return await self._o._run(lambda: self._o._sync.download(self._c, url, dest, **kw))
+
+    async def cancel(self) -> None:
+        await self._o._run(self._o._sync.cancel, self._c)
+
+
+class AsyncOrchestrator:
+    """Native async orchestration. The same primitives as Orchestrator, awaitable."""
+
+    def __init__(self, control_url: str):
+        self._sync = Orchestrator(control_url)
+
+    @classmethod
+    def from_env(cls) -> "AsyncOrchestrator":
+        return cls(Orchestrator.from_env()._t.control)
+
+    async def __aenter__(self): return self
+    async def __aexit__(self, *exc):
+        try:
+            await self.cancel_all()
+        except Exception:
+            pass
+
+    async def _run(self, fn, *a, **kw):
+        # Run one blocking control call off the event loop.
+        return await asyncio.get_event_loop().run_in_executor(None, lambda: fn(*a, **kw))
+
+    async def info(self) -> dict: return await self._run(self._sync.info)
+    async def agents(self) -> list[dict]: return await self._run(self._sync.agents)
+
+    async def spawn(self, target: str) -> AsyncChild:
+        c = await self._run(self._sync.spawn, target)
+        return AsyncChild(self, c)
+
+    async def cancel(self, child: AsyncChild) -> None:
+        await child.cancel()
+
+    async def cancel_all(self) -> None:
+        await self._run(self._sync.cancel_all)

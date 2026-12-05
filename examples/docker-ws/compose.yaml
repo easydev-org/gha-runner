@@ -1,0 +1,5 @@
+# A minimal compose environment the runner brings up before the script runs.
+services:
+  hello:
+    image: alpine:3.20
+    command: ["sh", "-c", "echo compose-service-ran && sleep 2"]
