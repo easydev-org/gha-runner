@@ -1,0 +1,74 @@
+name: orchestrate
+
+# The Python way: this job starts the orchd daemon (relay + quick tunnel + control API) and then runs a
+# Python orchestration script that spawns runners on many OSes, drives them, and collects results - WITH
+# NO MATRIX. The Python script is the whole orchestration.
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: python orchestration script (default examples/orchestrate/build_all.py)
+        required: false
+        type: string
+        default: examples/orchestrate/build_all.py
+
+permissions:
+  actions: write      # orchd dispatches child runs in THIS repo (same repo: GITHUB_TOKEN is enough)
+  contents: read
+
+jobs:
+  orchestrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: checkout ghactrl (orchd source + child build source)
+        uses: actions/checkout@v4
+        with:
+          repository: easydev-org/ghactrl
+          path: ghactrl
+
+      - uses: actions/setup-go@v5
+        with: { go-version: 'stable' }
+
+      - name: install cloudflared
+        run: |
+          curl -fsSL -o /tmp/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+
+      - name: build orchd
+        working-directory: ghactrl
+        run: CGO_ENABLED=0 go build -o /tmp/orchd ./cmd/orchd
+
+      - name: run orchd + the python orchestrator
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SCRIPT: ${{ inputs.script }}
+          PYTHONPATH: ${{ github.workspace }}/sdk
+        run: |
+          set -euo pipefail
+          # start the daemon; it prints GHA_CONTROL=<url> and keeps running
+          /tmp/orchd -repo "$GITHUB_REPOSITORY" -workflow console-child.yml -ref "$GITHUB_REF_NAME" \
+            -token "$GITHUB_TOKEN" -cloudflared /tmp/cloudflared -control 127.0.0.1:0 \
+            > /tmp/orchd.out 2>&1 &
+          ORCHD_PID=$!
+          # wait for the control URL
+          for i in $(seq 1 60); do
+            if grep -q '^GHA_CONTROL=' /tmp/orchd.out; then break; fi
+            sleep 2
+          done
+          export GHA_CONTROL="$(grep '^GHA_CONTROL=' /tmp/orchd.out | head -1 | cut -d= -f2-)"
+          echo "control API: $GHA_CONTROL"
+          if [ -z "$GHA_CONTROL" ]; then echo "::error::orchd did not come up"; cat /tmp/orchd.out; exit 1; fi
+
+          # run the python orchestration; on ANY exit, cancel all children (safety net)
+          set +e
+          python3 "$SCRIPT"
+          rc=$?
+          curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null || true
+          kill $ORCHD_PID 2>/dev/null || true
+          echo "=== orchd log ==="; tail -40 /tmp/orchd.out
+          exit $rc
