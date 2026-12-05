@@ -80,14 +80,24 @@ jobs:
           echo "control API: $GHA_CONTROL"
           if [ -z "$GHA_CONTROL" ]; then echo "::error::orchd did not come up"; cat /tmp/orchd.out; exit 1; fi
 
-          # run the python orchestration; on ANY exit, cancel all children (safety net)
+          # SAFETY NET: if this job is cancelled (SIGTERM) or interrupted, cancel EVERY child runner so
+          # none is left running. Without this, cancelling the orchestrator leaves children up until
+          # their max-runtime, because in external mode the relay (a different host) never notices.
+          cleanup() {
+            echo "orchestrator interrupted: cancelling all children"
+            curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null 2>&1 || true
+            kill $ORCHD_PID 2>/dev/null || true
+            exit 143
+          }
+          trap cleanup TERM INT
+
           set +e
           python3 "$SCRIPT"
           rc=$?
-          # Only abort leftovers if the script FAILED. On success the script already finished each
-          # child (agent exits 0 -> job success); cancelling now would race that and mark them cancelled.
+          # On failure, sweep up children the script did not finish. On success the script already
+          # finished each child (agent exits 0 -> job SUCCESS); cancelling now would race that.
           if [ "$rc" -ne 0 ]; then
-            curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null || true
+            curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null 2>&1 || true
           fi
           kill $ORCHD_PID 2>/dev/null || true
           echo "=== orchd log ==="; tail -40 /tmp/orchd.out
