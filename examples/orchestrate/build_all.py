@@ -79,6 +79,7 @@ def main() -> int:
         arts = ", ".join(f"{a.local} ({a.bytes}B {a.sha256[:12]})" for a in res.artifacts)
         print(f"[{t}] ok  {res.results}  artifacts: {arts}")
         built[t] = res
+        c.finish()   # end this runner cleanly (job = success)
 
     # 4. dependency: package on ubuntu, but only after a build finished (barrier via run_after)
     darwin = children["macos-latest"]
@@ -86,7 +87,7 @@ def main() -> int:
         pkg = o.run_after(children["ubuntu-latest"], deps=[darwin], script=PACKAGE, timeout=300)
         print("package:", pkg.results, [a.local for a in pkg.artifacts])
 
-    # 5. release every runner now
+    # 5. any child we never finished (never came up) is cancelled; finished ones already ended success
     o.cancel_all()
 
     n_ok = len(built)

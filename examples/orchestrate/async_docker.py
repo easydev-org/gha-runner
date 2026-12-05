@@ -33,8 +33,8 @@ async def one(o: AsyncOrchestrator, target: str, ws: Workspace):
     print(f"[{target}] run exit={res.exit} results={res.results}")
     for a in res.artifacts:
         print(f"[{target}] artifact {a.local} {a.bytes}B {a.sha256[:12]}")
-    # 5. always release the runner
-    await c.cancel()
+    # 5. finish cleanly (agent exits 0 -> the runner's job ends SUCCESS, not cancelled)
+    await c.finish()
     return res.ok
 
 

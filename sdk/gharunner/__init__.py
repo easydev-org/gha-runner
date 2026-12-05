@@ -258,6 +258,10 @@ class Orchestrator:
                 "cwd": cwd, "env": [f"{k}={v}" for k, v in (env or {}).items()], "timeout": timeout}
         return JobResult.from_dict(self._t.post("/run", {"jobname": child.jobname}, body))
 
+    def finish(self, child: Child) -> None:
+        """Ask the child's agent to exit cleanly (0) so its GitHub run ends SUCCESS, not cancelled."""
+        self._t.post("/finish", {"jobname": child.jobname})
+
     def cancel(self, child: Child) -> None:
         self._t.post("/cancel", {"jobname": child.jobname})
 
@@ -390,6 +394,9 @@ class AsyncChild:
 
     async def pull_release(self, repo: str, tag: str, name: str, dest: str, **kw) -> JobResult:
         return await self._o._run(lambda: self._o._sync.pull_release(self._c, repo, tag, name, dest, **kw))
+
+    async def finish(self) -> None:
+        await self._o._run(self._o._sync.finish, self._c)
 
     async def cancel(self) -> None:
         await self._o._run(self._o._sync.cancel, self._c)
