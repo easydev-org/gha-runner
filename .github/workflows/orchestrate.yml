@@ -12,6 +12,16 @@ on:
         required: false
         type: string
         default: examples/orchestrate/build_all.py
+      mode:
+        description: public address source - quick (cloudflared quick tunnel) or relay (fixed -public)
+        required: false
+        type: string
+        default: quick
+      public:
+        description: for mode=relay, the fixed wss://.../ws children dial
+        required: false
+        type: string
+        default: '' 
 
 permissions:
   actions: write      # orchd dispatches child runs in THIS repo (same repo: GITHUB_TOKEN is enough)
@@ -48,11 +58,21 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SCRIPT: ${{ inputs.script }}
           PYTHONPATH: ${{ github.workspace }}/sdk
+          MODE: ${{ inputs.mode }}
+          PUBLIC: ${{ inputs.public }}
         run: |
           set -euo pipefail
           # start the daemon; it prints GHA_CONTROL=<url> and keeps running
+          # quick mode: random cloudflared tunnel (no account). relay mode: fixed -public address
+          # fronted by your own proxy/tunnel; the embedded relay binds -relay <addr>.
+          extra=()
+          if [ "$MODE" = relay ]; then
+            extra=( -mode relay -relay 127.0.0.1:8080 -public "$PUBLIC" )
+          else
+            extra=( -mode quick )
+          fi
           /tmp/orchd -repo "$GITHUB_REPOSITORY" -workflow console-child.yml -ref "$GITHUB_REF_NAME" \
-            -token "$GITHUB_TOKEN" -cloudflared /tmp/cloudflared -control 127.0.0.1:0 \
+            -token "$GITHUB_TOKEN" -cloudflared /tmp/cloudflared -control 127.0.0.1:0 "${extra[@]}" \
             > /tmp/orchd.out 2>&1 &
           ORCHD_PID=$!
           # wait for the control URL
