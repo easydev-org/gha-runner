@@ -84,7 +84,11 @@ jobs:
           set +e
           python3 "$SCRIPT"
           rc=$?
-          curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null || true
+          # Only abort leftovers if the script FAILED. On success the script already finished each
+          # child (agent exits 0 -> job success); cancelling now would race that and mark them cancelled.
+          if [ "$rc" -ne 0 ]; then
+            curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null || true
+          fi
           kill $ORCHD_PID 2>/dev/null || true
           echo "=== orchd log ==="; tail -40 /tmp/orchd.out
           exit $rc
