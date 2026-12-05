@@ -1,12 +1,14 @@
 name: console-child
 
-# The CHILD runner for run-script.yml. An ordinary console workflow - checkout + the ghactrl action -
-# plus a label and a max-runtime so the job ends on its own. It is dispatched BY the orchestrator (not by
-# hand) with jobname/secret/server as inputs plus `os` picking the runner.
+# The CHILD runner for run-script.yml: an ordinary console workflow (checkout + the ghactrl action) plus
+# a label and a max-runtime so the job ends on its own. It is dispatched BY the orchestrator with
+# jobname/secret/server, and `os` picks this runner.
 #
-# The agent dials the orchestrator's temporary relay (through its cloudflared quick tunnel) and waits to
-# be driven. `max-runtime` guarantees the job does not hang if the orchestrator goes away. The script it
-# runs comes over the agent, so this repo needs NO checkout of the caller's code.
+# It also checks out easydev-org/ghactrl (public) so a child can do NATIVE builds of the agent - the
+# "matrix replacement": one Python script per child builds for THIS machine, prints `artifact: <path>`,
+# and the orchestrator collects it over the agent.
+#
+# The agent dials the orchestrator's temporary relay (through its cloudflared quick tunnel).
 
 on:
   workflow_dispatch:
@@ -25,10 +27,22 @@ jobs:
   console:
     runs-on: ${{ inputs.os }}
     name: child ${{ inputs.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+
+      - name: checkout ghactrl (source for native builds)
+        uses: actions/checkout@v4
+        with:
+          repository: easydev-org/ghactrl
+          path: ghactrl
+
+      - uses: actions/setup-go@v5
+        with: { go-version: 'stable' }
+
       - uses: easydev-org/ghactrl/action@main
+        env:
+          GHACTRL_SRC: ${{ github.workspace }}/ghactrl
         with:
           release: v0.0.9
           label: ${{ inputs.os }}

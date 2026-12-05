@@ -100,10 +100,11 @@ jobs:
           fi
           IFS=',' read -ra ts <<< "$TARGETS"
           for t in "${ts[@]}"; do args+=( -target "$(echo "$t" | xargs)" ); done
-          /tmp/ghactrl-orch "${args[@]}" | tee /tmp/orch.out
+          /tmp/ghactrl-orch "${args[@]}" -collect-dir "$GITHUB_WORKSPACE/artifacts" | tee /tmp/orch.out
 
-      - uses: actions/upload-artifact@v4
+      - name: collect + report
         if: always()
-        with:
-          name: orch-report
-          path: orch-report.json
+        run: |
+          echo "=== collected artifacts ==="
+          find "$GITHUB_WORKSPACE/artifacts" -type f -exec ls -l {} + 2>/dev/null || true
+          echo "=== report ==="; cat orch-report.json || true

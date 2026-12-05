@@ -1,0 +1,30 @@
+name: build-agents
+
+# Build the ghactrl agent on SIX runners of different OS/arch - with NO matrix. This workflow is just a
+# coordinator: it hands build.py + the six labels to easydev-org/gha-runner, which starts the runners,
+# drives each one to build NATIVELY, and collects the binaries back over the agent.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.RUNNERS_APP_ID }}
+          private-key: ${{ secrets.RUNNERS_APP_PRIVATE_KEY }}
+          owner: easydev-org
+          repositories: gha-runner
+
+      - uses: easydev-org/gha-runner/run@main
+        with:
+          script: examples/build-agent/build.py
+          lang: python3
+          targets: ubuntu-latest,ubuntu-26.04-arm,windows-latest,windows-11-arm,macos-latest,macos-26-intel
+          token: ${{ steps.app.outputs.token }}
