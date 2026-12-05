@@ -1,0 +1,109 @@
+name: run-script
+
+# THE RUNNERS-REPO ENTRYPOINT. A business repo's fixed action dispatches THIS workflow with a base64
+# script + target OSes. Everything about starting runners happens HERE and only here: the relay, the
+# cloudflared quick tunnel, the per-OS child dispatch, each child's URL+secret, driving each child as it
+# appears. The caller only sends a script.
+#
+# The orchestrator binary + the console action live in easydev-org/ghactrl; this repo is the thin,
+# org-owned "runner factory" that wires them together.
+
+on:
+  workflow_dispatch:
+    inputs:
+      script_b64:
+        description: "base64 of the script to run on every child"
+        required: true
+        type: string
+      lang:
+        description: "interpreter (python3, node, bash, ...)"
+        required: false
+        type: string
+        default: python3
+      targets:
+        description: "comma-separated runner labels to fan out to"
+        required: false
+        type: string
+        default: ubuntu-latest
+      command:
+        description: "alternative to a script: a shell command for every child"
+        required: false
+        type: string
+        default: ''
+      ghactrl_ref:
+        description: "ghactrl ref to build the orchestrator from"
+        required: false
+        type: string
+        default: main
+
+permissions:
+  actions: write      # dispatch the per-OS child workflow in THIS repo (same repo: GITHUB_TOKEN suffices)
+  contents: read
+
+jobs:
+  orchestrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: checkout ghactrl (orchestrator source)
+        uses: actions/checkout@v4
+        with:
+          repository: easydev-org/ghactrl
+          ref: ${{ inputs.ghactrl_ref }}
+          path: ghactrl
+
+      - uses: actions/setup-go@v5
+        with: { go-version: 'stable' }
+
+      - name: install cloudflared (quick tunnel)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+
+      - name: build the orchestrator
+        working-directory: ghactrl
+        run: CGO_ENABLED=0 go build -o /tmp/ghactrl-orch ./cmd/orch
+
+      - name: decode the script
+        id: script
+        env:
+          SCRIPT_B64: ${{ inputs.script_b64 }}
+          LANG: ${{ inputs.lang }}
+        run: |
+          set -euo pipefail
+          case "$LANG" in
+            python|python3) ext=py ;; node|javascript|js) ext=mjs ;;
+            bash|sh) ext=sh ;; pwsh|powershell) ext=ps1 ;; *) ext=txt ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/job"
+          printf '%s' "$SCRIPT_B64" | base64 -d > "$RUNNER_TEMP/job/main.$ext"
+          echo "script bytes: $(wc -c < "$RUNNER_TEMP/job/main.$ext")"
+          echo "path=$RUNNER_TEMP/job/main.$ext" >> "$GITHUB_OUTPUT"
+
+      - name: fan out and drive the children
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGETS: ${{ inputs.targets }}
+          LANG: ${{ inputs.lang }}
+          COMMAND: ${{ inputs.command }}
+          SCRIPT_PATH: ${{ steps.script.outputs.path }}
+        run: |
+          set -euo pipefail
+          args=( -repo "$GITHUB_REPOSITORY" -workflow console-child.yml -ref "$GITHUB_REF_NAME"
+                 -cloudflared /tmp/cloudflared )
+          if [ -n "${COMMAND:-}" ]; then
+            args+=( -command "$COMMAND" )
+          else
+            args+=( -script-file "$SCRIPT_PATH" -script-lang "$LANG" )
+          fi
+          IFS=',' read -ra ts <<< "$TARGETS"
+          for t in "${ts[@]}"; do args+=( -target "$(echo "$t" | xargs)" ); done
+          /tmp/ghactrl-orch "${args[@]}" | tee /tmp/orch.out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: orch-report
+          path: orch-report.json

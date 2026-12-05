@@ -1,0 +1,36 @@
+name: console-child
+
+# The CHILD runner for run-script.yml. An ordinary console workflow - checkout + the ghactrl action -
+# plus a label and a max-runtime so the job ends on its own. It is dispatched BY the orchestrator (not by
+# hand) with jobname/secret/server as inputs plus `os` picking the runner.
+#
+# The agent dials the orchestrator's temporary relay (through its cloudflared quick tunnel) and waits to
+# be driven. `max-runtime` guarantees the job does not hang if the orchestrator goes away. The script it
+# runs comes over the agent, so this repo needs NO checkout of the caller's code.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:               { required: false, type: string, default: ubuntu-latest }
+      jobname:          { required: true,  type: string }
+      secret:           { required: true,  type: string }
+      server:           { required: true,  type: string }
+      proxy-target:     { required: false, type: string }
+      max-runtime:      { required: false, type: string, default: "300" }
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    runs-on: ${{ inputs.os }}
+    name: child ${{ inputs.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: easydev-org/ghactrl/action@main
+        with:
+          release: v0.0.9
+          label: ${{ inputs.os }}
+          max-runtime: ${{ inputs.max-runtime }}
+          max-seconds: "660"
