@@ -214,8 +214,9 @@ class _Transport:
 # ============================ SYNC API ============================
 
 class Orchestrator:
-    def __init__(self, control_url: str):
+    def __init__(self, control_url: str, *, cleanup_on_exit: bool = False):
         self._t = _Transport(control_url)
+        self._cleanup = cleanup_on_exit
 
     @classmethod
     def from_env(cls) -> "Orchestrator":
@@ -226,10 +227,13 @@ class Orchestrator:
 
     def __enter__(self): return self
     def __exit__(self, *exc):
-        try:
-            self.cancel_all()
-        except Exception:
-            pass
+        # Do NOT cancel by default: a finished child must be allowed to register its clean exit, or it
+        # becomes 'cancelled'. Callers finish/cancel explicitly; opt in with cleanup_on_exit=True.
+        if self._cleanup:
+            try:
+                self.cancel_all()
+            except Exception:
+                pass
 
     # control
     def info(self) -> dict: return self._t.get("/info")
@@ -414,8 +418,8 @@ class AsyncChild:
 class AsyncOrchestrator:
     """Native async orchestration. The same primitives as Orchestrator, awaitable."""
 
-    def __init__(self, control_url: str):
-        self._sync = Orchestrator(control_url)
+    def __init__(self, control_url: str, *, cleanup_on_exit: bool = False):
+        self._sync = Orchestrator(control_url, cleanup_on_exit=cleanup_on_exit)
 
     @classmethod
     def from_env(cls) -> "AsyncOrchestrator":
@@ -423,10 +427,11 @@ class AsyncOrchestrator:
 
     async def __aenter__(self): return self
     async def __aexit__(self, *exc):
-        try:
-            await self.cancel_all()
-        except Exception:
-            pass
+        if self._sync._cleanup:
+            try:
+                await self.cancel_all()
+            except Exception:
+                pass
 
     async def _run(self, fn, *a, **kw):
         # Run one blocking control call off the event loop.
