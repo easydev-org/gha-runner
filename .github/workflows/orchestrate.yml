@@ -19,11 +19,6 @@ on:
         required: false
         type: string
         default: ''
-      opkey:
-        description: operator key of the shared relay (only used when `relay` is a URL)
-        required: false
-        type: string
-        default: '' 
 
 permissions:
   actions: write      # orchd dispatches child runs in THIS repo (same repo: GITHUB_TOKEN is enough)
@@ -61,7 +56,9 @@ jobs:
           SCRIPT: ${{ inputs.script }}
           PYTHONPATH: ${{ github.workspace }}/sdk
           RELAY: ${{ inputs.relay }}
-          OPKEY: ${{ inputs.opkey }}
+          # The shared relay's operator key comes from a SECRET - never a plaintext input, never in the
+          # repo. It is only used when `relay` is a URL (external mode); quick mode needs no key.
+          OPKEY: ${{ secrets.GHACTRL_OPERATOR_KEY }}
         run: |
           set -euo pipefail
           # start the daemon; it prints GHA_CONTROL=<url> and keeps running
