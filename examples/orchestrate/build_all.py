@@ -79,7 +79,10 @@ def main() -> int:
         arts = ", ".join(f"{a.local} ({a.bytes}B {a.sha256[:12]})" for a in res.artifacts)
         print(f"[{t}] ok  {res.results}  artifacts: {arts}")
         built[t] = res
-        o.finish(c)   # end this runner cleanly (job = success)
+        try:
+            o.finish(c)   # end this runner cleanly (job = success)
+        except Exception as e:
+            print(f"[{t}] finish: {e}")
 
     # 4. dependency: package on ubuntu, but only after a build finished (barrier via run_after)
     darwin = children["macos-latest"]

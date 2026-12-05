@@ -34,7 +34,10 @@ async def one(o: AsyncOrchestrator, target: str, ws: Workspace):
     for a in res.artifacts:
         print(f"[{target}] artifact {a.local} {a.bytes}B {a.sha256[:12]}")
     # 5. finish cleanly (agent exits 0 -> the runner's job ends SUCCESS, not cancelled)
-    await c.finish()
+    try:
+        await c.finish()
+    except Exception as e:
+        print(f"[{target}] finish: {e}")
     return res.ok
 
 
