@@ -23,6 +23,7 @@ on:
 permissions:
   actions: write      # orchd dispatches child runs in THIS repo (same repo: GITHUB_TOKEN is enough)
   contents: read
+  packages: write     # the orchestrator pushes/pulls the big build inputs & outputs on ghcr
 
 jobs:
   orchestrate:
