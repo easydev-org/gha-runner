@@ -90,7 +90,7 @@ async def main() -> int:
             cd ..
             tar czf ../musl-src.tgz musl objs.txt
             ls -l ../musl-src.tgz
-            export PYTHONPATH=$PWD/../sdk GH_TOKEN={tok!r}
+            export PYTHONPATH="$GITHUB_WORKSPACE/sdk" GH_TOKEN={tok!r}
             python3 -m gharunner.oci push {src_ref} ../musl-src.tgz
         '''), timeout=900)
         print("[builder] prepare+push src:", r.exit, r.uploaded if hasattr(r,'uploaded') else "")
@@ -103,7 +103,7 @@ async def main() -> int:
             pull = await w.run(shell=textwrap.dedent(f'''
                 set -eu
                 mkdir -p {WORK}; cd {WORK}
-                export PYTHONPATH=$PWD/../sdk GH_TOKEN={tok!r}
+                export PYTHONPATH="$GITHUB_WORKSPACE/sdk" GH_TOKEN={tok!r}
                 mkdir -p src && (cd src && python3 -m gharunner.oci pull {src_ref} .)
                 tar xzf src/musl-src.tgz
                 cd musl
@@ -118,7 +118,7 @@ async def main() -> int:
                 print(build.text[-800:]); return False
             push = await w.run(shell=textwrap.dedent(f'''
                 set -eu
-                export PYTHONPATH=$PWD/../sdk GH_TOKEN={tok!r}
+                export PYTHONPATH="$GITHUB_WORKSPACE/sdk" GH_TOKEN={tok!r}
                 cd {WORK}
                 python3 -m gharunner.oci push {shard_ref(i)} shard-{i}.tgz
             '''), timeout=600)
@@ -135,7 +135,7 @@ async def main() -> int:
         r = await builder.run(shell=textwrap.dedent(f'''
             set -eu
             cd {WORK}/musl
-            export PYTHONPATH=$PWD/../../sdk GH_TOKEN={tok!r}
+            export PYTHONPATH="$GITHUB_WORKSPACE/sdk" GH_TOKEN={tok!r}
             for i in $(seq 0 {SHARDS-1}); do
               rm -rf ../sh$i; mkdir -p ../sh$i
               (cd ../sh$i && python3 -m gharunner.oci pull {shard_base}-$i .)
