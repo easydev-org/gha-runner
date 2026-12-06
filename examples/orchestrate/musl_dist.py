@@ -99,6 +99,7 @@ async def main() -> int:
 
         # ---- phase 2: workers compile their shards, push objects ----
         async def worker(i, w):
+            await asyncio.sleep(i * 3)  # stagger so the ghcr package is created by the first push
             pull = await w.run(shell=textwrap.dedent(f'''
                 set -eu
                 mkdir -p {WORK}; cd {WORK}
@@ -122,6 +123,8 @@ async def main() -> int:
                 python3 -m gharunner.oci push {shard_ref(i)} shard-{i}.tgz
             '''), timeout=600)
             print(f"[worker {i}] push shard exit={push.exit}")
+            if not push.ok:
+                print(f"[worker {i}] push output:\n" + push.text[-800:])
             return push.ok
 
         ok = await asyncio.gather(*[worker(i, w) for i, w in enumerate(workers)])
