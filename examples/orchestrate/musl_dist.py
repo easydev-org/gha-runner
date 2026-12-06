@@ -28,24 +28,23 @@ WORK = "muslwork"
 
 
 def shard_script(shard_index: int, total: int) -> str:
-    """Runs on a worker: configure, get the obj list, build my 1/N of it, tar my .o files, push to ghcr."""
-    return textwrap.dedent(f'''
-    set -eu
-    cd {WORK}/musl
-    # deterministic shard: split the sorted obj list into {total} parts, build part {shard_index}
-    python3 - <<'PY'
-    import subprocess, sys
-    objs = [l.strip() for l in open("../objs.txt") if l.strip()]
-    n = {total}; i = {shard_index}
-    mine = [o for k, o in enumerate(objs) if k % n == i]
-    open("../mine.txt","w").write("\\n".join(mine))
-    print(f"shard {i}/{n}: {{len(mine)}} objects")
-    PY
-    make -j$(nproc) $(cat ../mine.txt) >../build.log 2>&1 || {{ tail -40 ../build.log; exit 1; }}
-    # tar only the .o files this shard produced
-    tar czf ../shard-{shard_index}.tgz $(cat ../mine.txt)
-    ls -l ../shard-{shard_index}.tgz
-    ''')
+    """Runs on a worker: configure, take my 1/N of the obj list, build them, tar my .o files."""
+    py = (
+        "import os\n"
+        "objs=[l.strip() for l in open('../objs.txt') if l.strip()]\n"
+        "n=int(os.environ['SHARD_TOTAL']); i=int(os.environ['SHARD_INDEX'])\n"
+        "mine=[o for k,o in enumerate(objs) if k % n == i]\n"
+        "open('../mine.txt','w').write('\\n'.join(mine))\n"
+        "print('shard %d/%d: %d objects' % (i,n,len(mine)))\n"
+    )
+    return (
+        "set -eu\n"
+        f"cd {WORK}/musl\n"
+        f"SHARD_INDEX={shard_index} SHARD_TOTAL={total} python3 -c {shlex.quote(py)}\n"
+        "make -j$(nproc) $(cat ../mine.txt) >../build.log 2>&1 || { tail -40 ../build.log; exit 1; }\n"
+        f"tar czf ../shard-{shard_index}.tgz $(cat ../mine.txt)\n"
+        f"ls -l ../shard-{shard_index}.tgz\n"
+    )
 
 
 async def main() -> int:
