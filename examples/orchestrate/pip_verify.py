@@ -33,7 +33,8 @@ async def main() -> int:
         results = await plan.run(o, idle_timeout=60)
     ok = True
     for name, tr in results.items():
-        print(f"  {name:6s} ok={tr.ok} [{', '.join(f'{n}={\"ok\" if j.ok else \"FAIL\"}' for n,j in tr.jobs.items())}]")
+        js = ", ".join("%s=%s" % (n, "ok" if j.ok else "FAIL") for n, j in tr.jobs.items())
+        print("  %-6s ok=%s [%s]" % (name, tr.ok, js))
         for jn, jr in tr.jobs.items():
             out = (jr.result.output if jr.result else [])
             for ln in out:
