@@ -44,7 +44,7 @@ def build_plan():
         Job("l", kind="shell", shell='echo "linting"'),
     )))
     p.add(Task("test", needs=("build",), repeat=3, jobs=(
-        Job("t", kind="shell", shell='echo "testing (copy $GITHUB_RUN_ID)"'),
+        Job("t", kind="shell", shell='echo "test copy on host=$(hostname)"'),
     )))
     # named run sets
     p.preset("check", ["lint", "test"])
@@ -62,6 +62,10 @@ async def show(o, plan, targets):
         state = "SKIPPED" if tr.skipped else ("ok" if tr.ok else "FAILED")
         extra = f" x{len(tr.variants)}" if tr.variants else ""
         print(f"  {name:8s} {state}{extra}  {tr.error[:70]}")
+        if tr.variants:  # repeat>1: show each parallel copy's runner + output
+            for v in tr.variants:
+                out = v.output("t").strip().replace(chr(10), " ")
+                print(f"      copy runner={v.jobname:16s} ok={v.ok}  {out}")
 
 
 async def main() -> int:
