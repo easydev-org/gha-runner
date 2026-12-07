@@ -453,6 +453,6 @@ class AsyncOrchestrator:
 
 # Declarative layer (kept in a submodule to avoid import cost when unused).
 try:
-    from .plan import Plan, Task, TaskRun, Runner, Scheduler  # noqa: F401
+    from .plan import Plan, Task, Job, JobRun, TaskRun, Runner, Scheduler  # noqa: F401
 except Exception:  # pragma: no cover
     pass
