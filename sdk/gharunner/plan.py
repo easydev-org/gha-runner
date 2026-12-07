@@ -23,6 +23,7 @@ the "step"). Jobs/Steps are never raw scripts written outside this model.
 from __future__ import annotations
 
 import asyncio
+import json
 import base64
 import shlex
 import time
@@ -73,12 +74,18 @@ class Job:
     token: str = ""
     token_env: str = "GH_TOKEN"
 
+    # python (kind="python"): call a FUNCTION, not a script.
+    file: str = ""                  # a .py file in the Task's upload (e.g. "ci/main.py")
+    func: str = ""                  # function name inside that file (or inside `call` module)
+    call: str = ""                  # alternative: "pkg.mod:func" (import an installed module)
+    kwargs: dict = field(default_factory=dict)   # keyword args passed to the function (JSON-safe)
+
     # ordering / retry
     needs: tuple[str, ...] = ()
     timeout: int = 900
     retries: int = 0
 
-    KINDS = ("shell", "script", "docker", "file", "release")
+    KINDS = ("shell", "script", "python", "docker", "file", "release")
 
     def validate(self) -> None:
         if not self.name:
@@ -89,6 +96,12 @@ class Job:
             raise ValueError(f"job {self.name!r}: kind=shell needs shell=")
         if self.kind == "script" and not self.script:
             raise ValueError(f"job {self.name!r}: kind=script needs script=")
+        if self.kind == "python":
+            have_inline = bool(self.file and self.func)
+            have_call = bool(self.call and ":" in self.call)
+            if not (have_inline or have_call):
+                raise ValueError(f"job {self.name!r}: kind=python needs file=+func= (a function in the "
+                                 "uploaded folder) or call='pkg.mod:func'")
         if self.kind == "docker":
             if self.action not in ("up", "down", "pull", "run"):
                 raise ValueError(f"job {self.name!r}: docker action must be up/down/pull/run")
@@ -130,6 +143,12 @@ class Task:
     download: tuple[str, ...] = ()   # runner paths pulled back to the orchestrator after the Task
     needs: tuple[str, ...] = ()      # other TASKS in the Plan
     fails_fast: bool = True
+
+    # ONE-TIME setup on every runner BEFORE its jobs (so a python Job's libraries are installed).
+    # Run once per runner and remembered, so a reused runner is not reinstalled.
+    pip: tuple[str, ...] = ()          # packages: python3 -m pip install --user <pkgs>
+    requirements: str = ""             # a requirements.txt inside `upload` (relative path)
+    setup: str = ""                    # any shell line run once (e.g. "pip install -e ." or apt)
 
     def __post_init__(self):
         if not self.jobs:
@@ -314,6 +333,7 @@ class Runner:
     last_active: float = field(default_factory=time.monotonic)
     tasks: int = 0
     uploaded: Workspace | None = None
+    prepared: frozenset = frozenset()   # setup "signature" already applied on this runner
 
 
 # ============================ Scheduler ============================
@@ -379,6 +399,19 @@ class Scheduler:
         if j.kind == "script":
             return await c.run(script=j.script, lang=j.lang, args=list(j.args), cwd=j.cwd,
                                env=j.env, timeout=j.timeout)
+        if j.kind == "python":
+            # The user writes NO script: they name a function in the uploaded folder (file=+func=) or an
+            # installed module (call="pkg.mod:func"). A FIXED bootstrap imports and calls it.
+            if j.file:
+                mod, fn = j.file, j.func
+                mode = "file"
+            else:
+                mod, _, fn = j.call.partition(":")
+                mode = "call"
+            argv = [mode, mod, fn, json.dumps(j.kwargs)]
+            cmd = ("python3 -c " + shlex.quote(_PY_BOOT) + " " +
+                   " ".join(shlex.quote(a) for a in argv))
+            return await c.run(shell=cmd, cwd=j.cwd, env=j.env, timeout=j.timeout)
         if j.kind == "docker":
             if j.action == "down":
                 return await c.docker_compose_down(j.dir, timeout=j.timeout)
@@ -444,6 +477,24 @@ class Scheduler:
             except Exception as e:  # noqa: BLE001
                 tr.error = f"upload: {e}"
                 return tr
+
+        # ONE-TIME dependency install on this runner, before any job runs. Remembered on the runner so
+        # a reused runner is not reinstalled for the next Task.
+        sig = frozenset((t.pip, (t.requirements,), (t.setup,)))
+        if sig and sig not in r.prepared:
+            setup_lines = []
+            if t.pip:
+                setup_lines.append("python3 -m pip install --user --quiet " + " ".join(shlex.quote(x) for x in t.pip))
+            if t.requirements:
+                req = (t.upload_dest + "/" if t.upload_dest else "") + t.requirements
+                setup_lines.append(f"python3 -m pip install --user --quiet -r {shlex.quote(req)}")
+            if t.setup:
+                setup_lines.append(t.setup)
+            prep = await r.child.run(shell="set -e\n" + "\n".join(setup_lines), timeout=1800)
+            if not prep.ok:
+                tr.error = f"setup failed (exit {prep.exit}): {prep.text[-500:]}"
+                return tr
+            r.prepared = r.prepared | {sig}
 
         jobs = {j.name: j for j in t.jobs}
         pending, inflight, failed = set(jobs), {}, set()
@@ -523,6 +574,33 @@ class Scheduler:
                     await self._finish(r)
         return self.results
 
+
+
+# Fixed bootstrap for kind="python". The user NEVER writes this - they only name a file+func (in the
+# uploaded folder) or a "pkg:func". argv: <mode> <target> <func> <kwargs-json>
+#   mode=file : target is a .py path; import it by path and call func(**kwargs)
+#   mode=call : target is "pkg.mod"; import it and call func(**kwargs)
+_PY_BOOT = r"""
+import sys, json, importlib, importlib.util, traceback
+mode, target, func, kwjson = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+kwargs = json.loads(kwjson) if kwjson else {}
+try:
+    if mode == "file":
+        spec = importlib.util.spec_from_file_location("__step__", target)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    else:
+        mod = importlib.import_module(target)
+    fn = getattr(mod, func)
+    out = fn(**kwargs)
+    if out is not None:
+        print(out)
+except SystemExit:
+    raise
+except Exception:
+    traceback.print_exc()
+    sys.exit(1)
+"""
 
 def _looks_like_url(s: str) -> bool:
     return s.startswith(("http://", "https://"))

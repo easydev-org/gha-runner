@@ -114,6 +114,20 @@ async def test_task_dag_reuse():
     assert len(o.spawned) == 1, o.spawned
 
 
+async def test_python_kind_and_setup():
+    o = FakeOrch()
+    t = Task("t", upload={"ci/m.py": "def go(x):\n return x"},
+             pip=("aiohttp",), setup="echo prepped",
+             jobs=(Job("call", kind="python", file="ci/m.py", func="go", kwargs={"x": 1}),))
+    s = Scheduler(o)
+    res = await s.run(Plan().add(t))
+    assert res["t"].ok, res["t"]
+    shells = [e[1] for e in o.children[0].log if e[0] == "run"]
+    # setup ran (pip), and the python bootstrap ran
+    assert any("pip install" in (x or "") and "aiohttp" in (x or "") for x in shells), shells
+    assert any("__step__" in (x or "") or "importlib" in (x or "") for x in shells), shells
+
+
 def main():
     test_task_requires_jobs()
     test_job_validate_kinds()
@@ -121,6 +135,7 @@ def main():
     asyncio.run(test_dispatch_docker_and_file())
     asyncio.run(test_task_upload_and_download())
     asyncio.run(test_task_dag_reuse())
+    asyncio.run(test_python_kind_and_setup())
     print("plan tests OK")
 
 
