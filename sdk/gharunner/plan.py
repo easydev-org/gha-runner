@@ -101,6 +101,7 @@ class Job:
     needs: tuple[str, ...] = ()
     timeout: int = 900
     retries: int = 0
+    sudo: bool = False              # run this job as root (sudo -E on unix)
 
     KINDS = ("shell", "python", "node", "powershell", "pwsh", "cmd", "pip", "docker", "file", "release")
 
@@ -641,7 +642,7 @@ class Scheduler:
             # OS default shell - so $VAR, [[ ]], $(...), pipes and quoting mean the same everywhere and
             # there is no cmd.exe %VAR%/^ divergence. Implicit capability 'bash' fails fast if absent.
             return await c.run(script=j.shell, lang=r.bash_lang, args=list(j.args),
-                               cwd=j.cwd, env=j.env, timeout=j.timeout)
+                               cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
         if j.kind == "python":
             # A python JOB, like a shell job but python. We pass a COMPLETE SCRIPT to the agent
             # (script+lang) or an argv - NOT a POSIX shell line - so the exact same job runs on
@@ -653,11 +654,11 @@ class Scheduler:
             if j.code:
                 # inline source, run as a script file
                 return await c.run(script=j.code, lang=r.python_lang, args=list(j.args),
-                                   cwd=j.cwd, env=j.env, timeout=j.timeout)
+                                   cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
             if j.file and not (j.func or j.call):
                 # plain file: run it directly (args appended)
                 argv = [r.python_cmd, j.file] + [str(a) for a in j.args]
-                return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
+                return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
             # file+func or call="pkg:func": a fixed bootstrap imports and CALLS the function
             if j.file:
                 mod, fn, mode = j.file, j.func, "file"
@@ -666,31 +667,31 @@ class Scheduler:
                 mode = "call"
             boot_args = [mode, mod, fn, json.dumps(j.kwargs)]
             return await c.run(script=_PY_BOOT, lang=r.python_lang, args=boot_args,
-                               cwd=j.cwd, env=j.env, timeout=j.timeout)
+                               cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
         if j.kind == "node":
             if j.code:
                 return await c.run(script=j.code, lang="node", args=list(j.args),
-                                   cwd=j.cwd, env=j.env, timeout=j.timeout)
+                                   cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
             argv = [r.node_cmd, j.file] + [str(a) for a in j.args]
-            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
+            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
         if j.kind in ("powershell", "pwsh"):
             # A PowerShell JOB: `code=` is a WHOLE .ps1 script, sent as a script FILE and run by
             # pwsh (PS7, cross-platform) or powershell.exe - never on a command line, so nothing is
             # escaped. Write it in a triple-quoted string.
             if j.code:
                 return await c.run(script=j.code, lang=r.ps_lang, args=list(j.args),
-                                   cwd=j.cwd, env=j.env, timeout=j.timeout)
+                                   cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
             argv = [r.ps_cmd, "-NoProfile", "-File", j.file] + [str(a) for a in j.args]
-            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
+            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
         if j.kind == "cmd":
             # A Windows cmd.exe JOB (classic batch). `code=` is a WHOLE .bat script, sent as a file and
             # run by cmd.exe - never on a command line, so %VAR%, quotes, ^, & and newlines are literal.
             # (Windows only: the capability probe implies 'cmd', which is absent elsewhere -> fail-fast.)
             if j.code:
                 return await c.run(script=j.code, lang="cmd", args=list(j.args),
-                                   cwd=j.cwd, env=j.env, timeout=j.timeout)
+                                   cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
             argv = [r.cmd_cmd, "/d", "/s", "/c", j.file] + [str(a) for a in j.args]
-            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
+            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
         if j.kind == "pip":
             # A dedicated "install libraries" job. argv (no shell), robust across PEP-668
             # (macOS/Homebrew, Debian) and identical on Windows: try --user, then
@@ -701,7 +702,7 @@ class Scheduler:
                 target += ["-r", j.requirements]
             last = None
             for flags in (["--user"], ["--user", "--break-system-packages"], ["--break-system-packages"]):
-                res = await c.run(argv=base + flags + target, cwd=j.cwd, env=j.env, timeout=j.timeout)
+                res = await c.run(argv=base + flags + target, cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
                 if res.ok:
                     return res
                 last = res
@@ -721,7 +722,7 @@ class Scheduler:
                 argv.append(j.image)
                 if j.command:
                     argv += shlex.split(j.command)
-                return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
+                return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout, sudo=j.sudo)
         if j.kind == "file":
             if j.action == "get":
                 if j.content or (j.src and not _looks_like_url(j.src) and not _looks_like_oci(j.src)):
