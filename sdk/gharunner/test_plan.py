@@ -1,4 +1,4 @@
-"""Self-contained tests for the Job/Task/Plan model (run: python -m gharunner.test_plan)."""
+"""Self-contained tests for Job/Task/Plan (run: python -m gharunner.test_plan)."""
 import asyncio
 from gharunner import JobResult
 from gharunner.plan import Plan, Task, Job, Scheduler
@@ -7,11 +7,12 @@ from gharunner.plan import Plan, Task, Job, Scheduler
 class FakeChild:
     def __init__(self, os, jobname):
         self.os, self.jobname, self.target = os, jobname, os
-        self.log = []          # records (method, args) to prove dispatch
+        self.log = []
     async def wait_ready(self, timeout=300): return self
-    async def put_workspace(self, ws, dest=""): return len(ws)
+    async def put_workspace(self, ws, dest=""): self.log.append(("put_workspace", dest)); return len(ws)
     async def run(self, **kw):
-        await asyncio.sleep(0.01); self.log.append(("run", kw)); return JobResult(exit=0, results=["ok"])
+        await asyncio.sleep(0.005); self.log.append(("run", kw.get("shell") or kw.get("script") or ""))
+        return JobResult(exit=0, output=["x"], results=["ok"])
     async def docker_compose_up(self, d, **kw): self.log.append(("compose_up", d)); return JobResult(exit=0)
     async def docker_compose_down(self, d, **kw): self.log.append(("compose_down", d)); return JobResult(exit=0)
     async def pull_image(self, img, **kw): self.log.append(("image", img)); return JobResult(exit=0)
@@ -32,76 +33,94 @@ class FakeOrch:
 
 
 def test_task_requires_jobs():
-    try:
-        Task("empty", os="x")
-        assert False, "Task with no jobs should raise"
-    except ValueError as e:
-        assert "at least one Job" in str(e)
+    try: Task("empty"); assert False
+    except ValueError as e: assert "at least one Job" in str(e)
 
 
-def test_job_kinds_validate():
-    Job("a", kind="shell", shell="x").validate()
-    Job("b", kind="script", script="print(1)").validate()
-    Job("c", kind="compose", dir="ci").validate()
-    Job("d", kind="image", image="alpine:3.20").validate()
-    Job("e", kind="download", url="http://x", dest="f").validate()
-    Job("f", kind="write", path="p", content="hi").validate()
-    Job("g", kind="pull_oci", ref="ghcr.io/a/b:t", dest="in").validate()
-    for bad in [Job("x", kind="nope"), Job("s", kind="shell"), Job("i", kind="image")]:
+def test_job_validate_kinds():
+    Job("s", kind="shell", shell="x").validate()
+    Job("c", kind="script", script="print(1)").validate()
+    Job("d", kind="docker", action="up", dir="ci").validate()
+    Job("p", kind="docker", action="pull", image="alpine:3.20").validate()
+    Job("r", kind="docker", action="run", image="alpine", command="echo hi").validate()
+    Job("f", kind="file", action="get", src="http://x/f", dst="in/f").validate()
+    Job("w", kind="file", action="put", content="hi", dst="ghcr.io/a/b:t").validate()
+    Job("u", kind="release", action="upload", src="out/x.zip", tag="ci-1").validate()
+    for bad in [Job("x"), Job("d", kind="docker", action="up"),
+                Job("f", kind="file", action="get"), Job("u", kind="release", action="upload")]:
         try: bad.validate(); assert False, bad
         except ValueError: pass
 
 
-def test_job_levels_within_task():
-    t = Task("t", os="x", jobs=(
-        Job("a", shell="a"),
-        Job("b", shell="b"),
-        Job("c", shell="c", needs=("a",)),
-        Job("d", shell="d", needs=("a", "b")),
-    ))
+def test_job_levels():
+    t = Task("t", jobs=(Job("a", shell="a"), Job("b", shell="b"),
+                        Job("c", shell="c", needs=("a",)), Job("d", shell="d", needs=("a", "b"))))
     assert t.job_levels() == [["a", "b"], ["c", "d"]]
 
 
-async def test_dispatch_all_kinds():
+async def test_dispatch_docker_and_file():
     o = FakeOrch()
-    t = Task("t", os="ubuntu-latest", jobs=(
-        Job("sh", kind="shell", shell="echo hi"),
-        Job("sc", kind="script", script="print(1)"),
-        Job("img", kind="image", image="alpine:3.20"),
-        Job("pkg", kind="compose", dir="ci"),
-        Job("dl", kind="download", url="http://x/f", dest="in/f"),
-        Job("wr", kind="write", path="ci/a.txt", content="x"),
-        Job("po", kind="pull_oci", ref="ghcr.io/a/b:t", dest="in"),
+    t = Task("t", jobs=(
+        Job("up", kind="docker", action="up", dir="ci"),
+        Job("pull", kind="docker", action="pull", image="alpine:3.20"),
+        Job("get", kind="file", action="get", src="https://x/f.tgz", dst="in/f.tgz"),
+        Job("write", kind="file", action="put", content="hello", dst="ci/a.txt"),
+        Job("oci", kind="file", action="get", src="ghcr.io/a/b:t", dst="in"),
+        Job("rel", kind="release", action="upload", src="out.zip", tag="ci-1"),
     ))
-    p = Plan().add(t)
-    s = Scheduler(o, max_per_os=8)
-    res = await s.run(p)
+    s = Scheduler(o)
+    res = await s.run(Plan().add(t))
     assert res["t"].ok, res["t"]
-    kinds = {m for m, *_ in o.children[0].log}
-    for k in ("compose_up", "image", "download", "pull_oci", "run"):
-        assert k in kinds, (k, kinds)
+    log = o.children[0].log
+    kinds = [e[0] for e in log]
+    assert "compose_up" in kinds and "image" in kinds and "download" in kinds
+    assert "push_release" in kinds
+    # inline write goes through `run` (base64)
+    assert any(e[0] == "run" and "base64 -d" in (e[1] if len(e) > 1 else "") for e in log)
 
 
-async def test_task_dag_and_reuse():
+async def test_task_upload_and_download():
+    o = FakeOrch()
+    t = Task("t", upload={"a.txt": "hi", "b.sh": "echo x"},
+             download=("out/result.txt",),
+             jobs=(Job("go", shell="cat a.txt"),))
+    # fake the read-back (base64 of "result")
+    orig = FakeChild.run
+    async def run(self, **kw):
+        if kw.get("shell", "").startswith("base64 -w0"):
+            self.log.append(("run", "base64"))
+            return JobResult(exit=0, output=["cmVzdWx0"])
+        return await orig(self, **kw)
+    FakeChild.run = run
+    try:
+        s = Scheduler(o, collect_dir="/tmp/ghacollect")
+        res = await s.run(Plan().add(t))
+    finally:
+        FakeChild.run = orig
+    assert any(m == "put_workspace" for m, *_ in o.children[0].log), o.children[0].log
+    assert res["t"].downloads, res["t"].downloads
+
+
+async def test_task_dag_reuse():
     o = FakeOrch()
     p = (Plan()
-         .add(Task("build", os="ubuntu-latest", jobs=(Job("b", shell="b"),)))
-         .add(Task("test",  os="ubuntu-latest", needs=("build",), jobs=(Job("t", shell="t"),)))
-         .add(Task("pkg",   os="ubuntu-latest", needs=("test",), jobs=(Job("p", shell="p"),))))
+         .add(Task("build", jobs=(Job("b", shell="b"),)))
+         .add(Task("test", needs=("build",), jobs=(Job("t", shell="t"),)))
+         .add(Task("pkg", needs=("test",), jobs=(Job("p", shell="p"),))))
     s = Scheduler(o)
     res = await s.run(p)
     assert all(r.ok for r in res.values())
     assert p.levels() == [["build"], ["test"], ["pkg"]]
-    # a SEQUENTIAL chain on the same OS reuses ONE runner
     assert len(o.spawned) == 1, o.spawned
 
 
 def main():
     test_task_requires_jobs()
-    test_job_kinds_validate()
-    test_job_levels_within_task()
-    asyncio.run(test_dispatch_all_kinds())
-    asyncio.run(test_task_dag_and_reuse())
+    test_job_validate_kinds()
+    test_job_levels()
+    asyncio.run(test_dispatch_docker_and_file())
+    asyncio.run(test_task_upload_and_download())
+    asyncio.run(test_task_dag_reuse())
     print("plan tests OK")
 
 

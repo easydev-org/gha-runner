@@ -1,26 +1,29 @@
-"""Declarative orchestration on top of the gharunner SDK — a strict three-layer model.
+"""Declarative orchestration on top of the gharunner SDK — strict three-layer model.
 
-There is no "just run a script" any more. Everything is described with three objects:
+Three objects, no ambiguity:
 
-  Job    - the ONLY executable unit. Exactly one of `shell` / `script`, plus cwd/env/args, a timeout and
-           retries. `needs` orders it against other JOBS in the SAME Task. A Job == one agent `job`.
+  Job    - the ONLY executable unit == one agent job (independent process/output). `kind` selects WHAT:
+             "shell"   shell=<line>
+             "script"  script=<src>, lang=...
+             "docker"  action="up"|"down"|"pull"|"run"   (all docker goes through here)
+             "file"    action="get"|"put"                (small or large, auto-chosen)
+             "release" action="upload"|"download"        (GitHub release assets)
+           `needs` orders Jobs INSIDE a Task; independent Jobs run in PARALLEL on the one runner.
 
-  Task   - what ONE runner does: a set of Jobs, a target `os`, an optional Workspace, and `needs`
-           against other TASKS. All of a Task's Jobs run on the SAME runner. Jobs with no unmet `needs`
-           run in PARALLEL on that one runner (the engine runs many jobs concurrently on one agent);
-           Job-level `needs` are honoured automatically.
+  Task   - what ONE runner does: `os`, a set of Jobs, optional `upload=` (a Workspace or dict of files
+           sent once to the runner) and `download=[...]` (paths to pull back when the Task ends), plus
+           `needs` against other TASKS.
 
   Plan   - a DAG of Tasks (cross-runner). The Scheduler runs ready Tasks in parallel, one runner per
-           Task, reusing an idle runner of the same OS for later Tasks, and releasing idle runners.
+           Task, reuses an idle runner for a later Task of the same OS, and releases idle runners.
 
-So the vocabulary is now unambiguous:
-  runner  ->  runs a Task  ->  which runs several Jobs (a Job is the observable unit, = one agent job).
-
-`gharunner.plan.Job` is also the plugin point: the SDK never runs anything that is not a Job.
+So: runner -> runs a Task -> which runs several Jobs (a Job is the observable unit = one agent job, i.e.
+the "step"). Jobs/Steps are never raw scripts written outside this model.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import shlex
 import time
 from dataclasses import dataclass, field
@@ -30,26 +33,14 @@ from . import AsyncChild, AsyncOrchestrator, JobResult, Workspace
 
 # ============================ Job (one action, the only executable unit) ============================
 
-# Every Job is ONE action, chosen by `kind`. docker, image pulls, and file transfer are Jobs too - not
-# loose methods. `needs` orders Jobs inside a Task; no-dependency Jobs run in parallel on the runner.
-#
-#   kind="shell"          run=<shell line>
-#   kind="script"         script=<src> lang=python3
-#   kind="compose"        dir=<dir> build=True detach=True   (docker compose up / down)
-#   kind="image"          ref=ghcr.io/... | alpine:3.20        (docker pull)
-#   kind="download"       url=<url> dest=<path>                (fetch a URL to a file on the runner)
-#   kind="write"          path=<path> content=<str|bytes> mode=0o644   (write one file)
-#   kind="pull_oci"       ref=<oci ref> dest=<dir>             (pull a big artifact from ghcr, no oras)
-#   kind="push_oci"       path=<file> ref=<oci ref> token_env=GH_TOKEN (push a big file to ghcr)
-#   kind="push_release"   path=<file> tag=<tag> [repo=<org/repo>]      (upload to a GitHub release)
-#   kind="pull_release"   repo=<org/repo> tag=<tag> name=<asset> dest=<path>
-
 @dataclass
 class Job:
-    """One action on a runner. `kind` picks WHAT; the rest are that kind's parameters."""
+    """One action on a runner. `kind` picks WHAT; `action` sub-selects (docker/file/release)."""
 
     name: str
     kind: str = "shell"
+    action: str = ""                # sub-action for kind in {docker, file, release}
+
     # shell / script
     shell: str = ""
     script: str = ""
@@ -57,67 +48,99 @@ class Job:
     args: tuple[str, ...] = ()
     cwd: str = ""
     env: dict[str, str] = field(default_factory=dict)
-    # compose
-    dir: str = ""
-    build: bool = True
-    detach: bool = True
-    # image
-    image: str = ""
-    # download / write / pull_*
-    url: str = ""
-    dest: str = ""
-    path: str = ""
-    content: str | bytes = ""
+
+    # docker (kind="docker")
+    dir: str = ""                   # compose dir (up/down)
+    build: bool = True              # up: --build
+    detach: bool = True             # up: -d
+    image: str = ""                 # pull / run image
+    command: str = ""               # run: command line inside the container
+    volumes: tuple[str, ...] = ()   # run: -v host:container
+    docker_args: tuple[str, ...] = ()  # run: extra `docker run` flags
+
+    # file (kind="file")
+    src: str = ""                   # get: url or oci ref; put: local path on runner
+    dst: str = ""                   # get: path on runner / dir; put: oci ref
+    content: str | bytes = ""       # convenience: write inline content to dst
     mode: int = 0o644
-    # oci / release
-    ref: str = ""
-    token_env: str = "GH_TOKEN"
-    token: str = ""             # optional literal token (else read from env on the runner via token_env)
-    tag: str = ""
+
+    # release (kind="release")
     repo: str = ""
+    tag: str = ""
     asset: str = ""
+
+    # transfer auth
+    token: str = ""
+    token_env: str = "GH_TOKEN"
+
     # ordering / retry
-    needs: tuple[str, ...] = ()     # other JOBS in the same Task
+    needs: tuple[str, ...] = ()
     timeout: int = 900
     retries: int = 0
 
-    KINDS = ("shell", "script", "compose", "image", "download", "write",
-             "pull_oci", "push_oci", "push_release", "pull_release")
+    KINDS = ("shell", "script", "docker", "file", "release")
 
     def validate(self) -> None:
         if not self.name:
             raise ValueError("job needs a name")
         if self.kind not in self.KINDS:
-            raise ValueError(f"job {self.name!r}: unknown kind {self.kind!r} (want one of {self.KINDS})")
-        need = {
-            "shell": self.shell, "script": self.script, "compose": self.dir,
-            "image": self.image, "download": self.url, "write": self.path,
-            "pull_oci": self.ref, "push_oci": self.path and self.ref,
-            "push_release": self.path and self.tag, "pull_release": self.tag,
-        }[self.kind]
-        if not need:
-            raise ValueError(f"job {self.name!r} (kind={self.kind}): missing required field")
+            raise ValueError(f"job {self.name!r}: unknown kind {self.kind!r} (want {self.KINDS})")
+        if self.kind == "shell" and not self.shell:
+            raise ValueError(f"job {self.name!r}: kind=shell needs shell=")
+        if self.kind == "script" and not self.script:
+            raise ValueError(f"job {self.name!r}: kind=script needs script=")
+        if self.kind == "docker":
+            if self.action not in ("up", "down", "pull", "run"):
+                raise ValueError(f"job {self.name!r}: docker action must be up/down/pull/run")
+            if self.action in ("up", "down") and not self.dir:
+                raise ValueError(f"job {self.name!r}: docker {self.action} needs dir=")
+            if self.action in ("pull", "run") and not self.image:
+                raise ValueError(f"job {self.name!r}: docker {self.action} needs image=")
+        if self.kind == "file":
+            if self.action not in ("get", "put"):
+                raise ValueError(f"job {self.name!r}: file action must be get/put")
+            if self.action == "get" and not self.src:
+                raise ValueError(f"job {self.name!r}: file get needs src= (url or oci ref)")
+            if self.action == "get" and not (self.dst or self.content):
+                raise ValueError(f"job {self.name!r}: file get needs dst=")
+            if self.action == "put" and not (self.content or self.src):
+                raise ValueError(f"job {self.name!r}: file put needs content= or src=")
+            if self.action == "put" and not self.dst:
+                raise ValueError(f"job {self.name!r}: file put needs dst= (oci ref)")
+        if self.kind == "release":
+            if self.action not in ("upload", "download"):
+                raise ValueError(f"job {self.name!r}: release action must be upload/download")
+            if self.action == "upload" and not (self.src and self.tag):
+                raise ValueError(f"job {self.name!r}: release upload needs src= and tag=")
+            if self.action == "download" and not (self.tag and self.asset and self.dst):
+                raise ValueError(f"job {self.name!r}: release download needs tag= asset= dst=")
 
 
-# ============================ Task (what ONE runner does) ============================
 # ============================ Task (what ONE runner does) ============================
 
 @dataclass
 class Task:
-    """What one runner does: a DAG of Jobs on a single OS, plus a Workspace and cross-task `needs`."""
+    """What one runner does: a DAG of Jobs on a single OS, an optional upload, and cross-task `needs`."""
 
     name: str
     os: str = "ubuntu-latest"
     jobs: tuple[Job, ...] = ()
-    workspace: Workspace | None = None
-    workspace_dest: str = ""
-    needs: tuple[str, ...] = ()     # other TASKS in the Plan
-    fails_fast: bool = True         # stop remaining jobs of this task when one fails
+    upload: Workspace | dict[str, str | bytes] | None = None  # sent once to the runner before the jobs
+    upload_dest: str = ""
+    download: tuple[str, ...] = ()   # runner paths pulled back to the orchestrator after the Task
+    needs: tuple[str, ...] = ()      # other TASKS in the Plan
+    fails_fast: bool = True
 
     def __post_init__(self):
         if not self.jobs:
             raise ValueError(f"task {self.name!r}: must contain at least one Job "
-                             "(a Task is no longer allowed to run a bare script)")
+                             "(a Task may not run a bare script)")
+
+    @property
+    def workspace(self) -> Workspace | None:
+        if isinstance(self.upload, dict):
+            return Workspace.from_mapping(self.upload)
+        return self.upload
 
     def validate(self) -> None:
         if not self.name:
@@ -131,11 +154,11 @@ class Task:
             for n in j.needs:
                 if n not in nameset:
                     raise ValueError(f"task {self.name!r} job {j.name!r} needs unknown job {n!r}")
-        self.job_order()  # cycle check
+        self.job_order()
 
     def job_order(self) -> list[str]:
-        order, seen, stack = [], set(), set()
         jobs = {j.name: j for j in self.jobs}
+        order, seen, stack = [], set(), set()
 
         def visit(n: str):
             if n in seen:
@@ -154,7 +177,6 @@ class Task:
         return order
 
     def job_levels(self) -> list[list[str]]:
-        """Parallel job waves inside this task (jobs in a wave can run together on the runner)."""
         jobs = {j.name: j for j in self.jobs}
         level: dict[str, int] = {}
         for n in self.job_order():
@@ -174,6 +196,7 @@ class Task:
 class JobRun:
     job: str
     jobname: str
+    kind: str = ""
     result: JobResult | None = None
     attempts: int = 0
     error: str = ""
@@ -189,6 +212,7 @@ class TaskRun:
     os: str
     jobname: str
     jobs: dict[str, JobRun] = field(default_factory=dict)
+    downloads: list[str] = field(default_factory=list)  # local paths pulled back
     error: str = ""
 
     @property
@@ -196,7 +220,7 @@ class TaskRun:
         return self.error == "" and all(j.ok for j in self.jobs.values())
 
 
-# ============================ Plan (DAG of Tasks) ============================
+# ============================ Plan ============================
 
 class Plan:
     def __init__(self, tasks: list[Task] | None = None):
@@ -280,30 +304,28 @@ class Plan:
         return out
 
 
-# ============================ Runner (live handle) ============================
+# ============================ Runner ============================
 
 @dataclass
 class Runner:
     child: AsyncChild
     os: str
-    state: str = "ready"          # spawning | ready | busy | idle | dead
+    state: str = "ready"
     last_active: float = field(default_factory=time.monotonic)
     tasks: int = 0
-    workspace: Workspace | None = None
+    uploaded: Workspace | None = None
 
 
 # ============================ Scheduler ============================
 
 class Scheduler:
-    """Runs a Plan: one runner per Task, reuse idle runners per OS, parallel jobs inside a Task,
-    Job/Task `needs` honoured, idle runners auto-released (finish -> job success)."""
-
     def __init__(self, orch: AsyncOrchestrator, *, idle_timeout: float = 120.0,
-                 max_per_os: int = 8, keep_warm: bool = False):
+                 max_per_os: int = 8, keep_warm: bool = False, collect_dir: str = "artifacts"):
         self.o = orch
         self.idle_timeout = idle_timeout
         self.max_per_os = max_per_os
         self.keep_warm = keep_warm
+        self.collect_dir = collect_dir
         self._idle: dict[str, list[Runner]] = {}
         self._live: dict[str, int] = {}
         self.runners: list[Runner] = []
@@ -312,16 +334,11 @@ class Scheduler:
     async def _acquire(self, os_name: str) -> Runner:
         pool = self._idle.get(os_name, [])
         if pool:
-            r = pool.pop()
-            r.state, r.last_active = "busy", time.monotonic()
-            return r
+            r = pool.pop(); r.state, r.last_active = "busy", time.monotonic(); return r
         while self._live.get(os_name, 0) >= self.max_per_os:
             await asyncio.sleep(0.2)
-            pool = self._idle.get(os_name, [])
-            if pool:
-                r = pool.pop()
-                r.state, r.last_active = "busy", time.monotonic()
-                return r
+            if self._idle.get(os_name):
+                r = self._idle[os_name].pop(); r.state, r.last_active = "busy", time.monotonic(); return r
         r = Runner(child=await self.o.spawn(os_name), os=os_name, state="spawning")
         await r.child.wait_ready()
         r.state, r.last_active = "busy", time.monotonic()
@@ -349,54 +366,66 @@ class Scheduler:
 
     async def _reap(self) -> None:
         now = time.monotonic()
-        for os_name, pool in list(self._idle.items()):
+        for _, pool in list(self._idle.items()):
             for r in list(pool):
                 if now - r.last_active > self.idle_timeout:
                     await self._finish(r)
 
+    # ---- dispatch one Job to the child ----
     async def _dispatch(self, r: Runner, j: Job) -> JobResult:
-        """Turn one Job (by kind) into a call on the child. This is the ONE place kinds are handled."""
         c = r.child
-        k = j.kind
-        if k == "shell":
+        if j.kind == "shell":
             return await c.run(shell=j.shell, cwd=j.cwd, env=j.env, timeout=j.timeout)
-        if k == "script":
-            return await c.run(script=j.script, lang=j.lang, args=list(j.args),
-                               cwd=j.cwd, env=j.env, timeout=j.timeout)
-        if k == "compose":
-            if not j.build and not j.detach:  # noqa: SIM108 - explicit
+        if j.kind == "script":
+            return await c.run(script=j.script, lang=j.lang, args=list(j.args), cwd=j.cwd,
+                               env=j.env, timeout=j.timeout)
+        if j.kind == "docker":
+            if j.action == "down":
                 return await c.docker_compose_down(j.dir, timeout=j.timeout)
-            return await c.docker_compose_up(j.dir, build=j.build, detach=j.detach, timeout=j.timeout)
-        if k == "image":
-            return await c.pull_image(j.image, timeout=j.timeout)
-        if k == "download":
-            return await c.download(j.url, j.dest, timeout=j.timeout)
-        if k == "write":
-            import base64 as _b64
-            data = j.content.encode() if isinstance(j.content, str) else j.content
-            # write through a tiny shell so it uses the same job/exit-code path as everything else
-            b64 = _b64.b64encode(data).decode()
-            cmd = (f'mkdir -p "$(dirname {shlex.quote(j.path)})" && '
-                   f'printf %s {shlex.quote(b64)} | base64 -d > {shlex.quote(j.path)}')
-            return await c.run(shell=cmd, timeout=j.timeout)
-        if k == "pull_oci":
-            return await c.pull_oci(j.ref, j.dest, token=j.token, timeout=j.timeout)
-        if k == "push_oci":
-            return await c.push_oci(j.path, j.ref, token=j.token, timeout=j.timeout)
-        if k == "push_release":
-            return await c.push_release(j.path, j.tag, repo=j.repo, timeout=j.timeout)
-        if k == "pull_release":
-            return await c.pull_release(j.repo, j.tag, j.asset, j.dest, timeout=j.timeout)
-        raise ValueError(f"unhandled kind {k!r}")
+            if j.action == "up":
+                return await c.docker_compose_up(j.dir, build=j.build, detach=j.detach, timeout=j.timeout)
+            if j.action == "pull":
+                return await c.pull_image(j.image, timeout=j.timeout)
+            if j.action == "run":
+                vols = " ".join(f"-v {shlex.quote(v)}" for v in j.volumes)
+                extra = " ".join(shlex.quote(a) for a in j.docker_args)
+                cmd = f"docker run --rm {vols} {extra} {shlex.quote(j.image)} {j.command}".strip()
+                return await c.run(shell=cmd, cwd=j.cwd, env=j.env, timeout=j.timeout)
+        if j.kind == "file":
+            if j.action == "get":
+                if j.content or (j.src and not _looks_like_url(j.src) and not _looks_like_oci(j.src)):
+                    # inline content write, or plain path copy handled as download below
+                    import base64 as _b64
+                    data = j.content.encode() if isinstance(j.content, str) else j.content
+                    b64 = _b64.b64encode(data).decode()
+                    cmd = (f'mkdir -p "$(dirname {shlex.quote(j.dst)})" && '
+                           f'printf %s {shlex.quote(b64)} | base64 -d > {shlex.quote(j.dst)}')
+                    return await c.run(shell=cmd, timeout=j.timeout)
+                if _looks_like_oci(j.src):
+                    return await c.pull_oci(j.src, j.dst or ".", token=j.token, timeout=j.timeout)
+                return await c.download(j.src, j.dst, timeout=j.timeout)
+            if j.action == "put":
+                import base64 as _b64
+                if j.content:
+                    data = j.content.encode() if isinstance(j.content, str) else j.content
+                    b64 = _b64.b64encode(data).decode()
+                    cmd = (f'mkdir -p "$(dirname {shlex.quote(j.dst)})" && '
+                           f'printf %s {shlex.quote(b64)} | base64 -d > {shlex.quote(j.dst)}')
+                    return await c.run(shell=cmd, timeout=j.timeout)
+                return await c.push_oci(j.src, j.dst, token=j.token, timeout=j.timeout)
+        if j.kind == "release":
+            if j.action == "upload":
+                return await c.push_release(j.src, j.tag, repo=j.repo, timeout=j.timeout)
+            return await c.pull_release(j.repo, j.tag, j.asset, j.dst, timeout=j.timeout)
+        raise ValueError(f"unhandled job kind {j.kind!r}")
 
-    async def _run_job(self, r: Runner, j: Job, jobname: str) -> JobRun:
-        jr = JobRun(job=j.name, jobname=jobname)
+    async def _run_job(self, r: Runner, j: Job) -> JobRun:
+        jr = JobRun(job=j.name, jobname=r.child.jobname, kind=j.kind)
         for attempt in range(1, j.retries + 2):
             jr.attempts = attempt
             try:
                 jr.result = await self._dispatch(r, j)
                 if jr.result.ok:
-                    jr.error = ""
                     return jr
                 jr.error = f"exit {jr.result.exit}"
             except Exception as e:  # noqa: BLE001
@@ -407,51 +436,57 @@ class Scheduler:
 
     async def _run_task(self, r: Runner, t: Task) -> TaskRun:
         tr = TaskRun(task=t.name, os=t.os, jobname=r.child.jobname)
-        if t.workspace is not None and r.workspace is not t.workspace:
+        ws = t.workspace
+        if ws is not None and r.uploaded is not ws:
             try:
-                await r.child.put_workspace(t.workspace, dest=t.workspace_dest)
-                r.workspace = t.workspace
+                await r.child.put_workspace(ws, dest=t.upload_dest)
+                r.uploaded = ws
             except Exception as e:  # noqa: BLE001
-                tr.error = f"workspace: {e}"
+                tr.error = f"upload: {e}"
                 return tr
 
         jobs = {j.name: j for j in t.jobs}
-        pending = set(jobs)
-        inflight: dict[str, asyncio.Task] = {}
-        failed: set[str] = set()
+        pending, inflight, failed = set(jobs), {}, set()
 
-        def ready_jobs() -> list[Job]:
-            return [j for n, j in jobs.items()
-                    if n in pending and all(d in tr.jobs for d in j.needs)]
+        def ready_jobs():
+            return [j for n, j in jobs.items() if n in pending and all(d in tr.jobs for d in j.needs)]
 
         while pending or inflight:
             if t.fails_fast and failed:
-                # mark the rest as skipped
                 for n in list(pending):
-                    tr.jobs[n] = JobRun(job=n, jobname=r.child.jobname, error="skipped (task failed)")
-                pending.clear()
-                break
+                    tr.jobs[n] = JobRun(job=n, jobname=r.child.jobname, kind=jobs[n].kind,
+                                        error="skipped (task failed)")
+                pending.clear(); break
             for j in ready_jobs():
                 if j.name in pending:
                     pending.discard(j.name)
-                    inflight[j.name] = asyncio.create_task(self._run_job(r, j, r.child.jobname))
+                    inflight[j.name] = asyncio.create_task(self._run_job(r, j))
             if not inflight:
                 for n in pending:
-                    tr.jobs[n] = JobRun(job=n, jobname=r.child.jobname, error="unreachable: unmet job needs")
-                pending.clear()
-                break
+                    tr.jobs[n] = JobRun(job=n, jobname=r.child.jobname, error="unreachable: unmet needs")
+                pending.clear(); break
             done, _ = await asyncio.wait(inflight.values(), return_when=asyncio.FIRST_COMPLETED)
             for name, fut in list(inflight.items()):
                 if fut in done:
-                    jr = fut.result()
-                    tr.jobs[name] = jr
-                    r.tasks += 0  # jobs counted below
+                    jr = fut.result(); tr.jobs[name] = jr
                     if not jr.ok and t.fails_fast:
                         failed.add(name)
                     del inflight[name]
-            r.tasks += 0
         r.tasks += 1
         r.last_active = time.monotonic()
+
+        # pull back any runner paths the Task asked for (small files, over the agent)
+        for path in t.download:
+            try:
+                import os as _os
+                local = _os.path.join(self.collect_dir, t.name, _os.path.basename(path))
+                _os.makedirs(_os.path.dirname(local), exist_ok=True)
+                data = await _pull(r.child, path)
+                with open(local, "wb") as f:
+                    f.write(data)
+                tr.downloads.append(local)
+            except Exception as e:  # noqa: BLE001
+                tr.error = (tr.error + f"; download {path}: {e}").strip("; ")
         return tr
 
     async def run(self, plan: Plan) -> dict[str, TaskRun]:
@@ -482,12 +517,28 @@ class Scheduler:
                     self.results[name] = fut.result()
                     del inflight[name]
             await self._reap()
-
         if not self.keep_warm:
             for r in list(self.runners):
                 if r.state == "idle":
                     await self._finish(r)
         return self.results
+
+
+def _looks_like_url(s: str) -> bool:
+    return s.startswith(("http://", "https://"))
+
+
+def _looks_like_oci(s: str) -> bool:
+    # ghcr.io/owner/repo:tag  or  registry:5000/a/b@sha256:...
+    return ("/" in s and (":" in s.split("/")[-1] or "@sha256:" in s)) or s.startswith("ghcr.io/")
+
+
+async def _pull(child: AsyncChild, path: str) -> bytes:
+    """Read a SMALL file from the runner over the agent (base64 through one shell job)."""
+    res = await child.run(shell=f'base64 -w0 {shlex.quote(path)}', timeout=120)
+    if not res.ok:
+        raise RuntimeError(f"read {path}: exit {res.exit}")
+    return base64.b64decode(res.text.strip())
 
 
 async def _plan_run(self: Plan, orch: AsyncOrchestrator, **sched_kw) -> dict[str, TaskRun]:
