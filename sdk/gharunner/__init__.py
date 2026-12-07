@@ -257,9 +257,9 @@ class Orchestrator:
 
     def run(self, child: Child, *, shell: str = "", script: str = "", lang: str = "python3",
             argv: list[str] | None = None, args: list[str] | None = None, cwd: str = "",
-            env: dict | None = None, timeout: int = 600, sudo: bool = False) -> JobResult:
+            env: dict | None = None, timeout: int = 600) -> JobResult:
         body = {"shell": shell, "script": script, "lang": lang, "argv": argv or [],
-                "args": args or [], "cwd": cwd, "sudo": sudo,
+                "args": args or [], "cwd": cwd,
                 "env": [f"{k}={v}" for k, v in (env or {}).items()], "timeout": timeout}
         return JobResult.from_dict(self._t.post("/run", {"jobname": child.jobname}, body))
 
