@@ -92,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           args=( -repo "$GITHUB_REPOSITORY" -workflow console-child.yml -ref "$GITHUB_REF_NAME"
-                 -cloudflared /tmp/cloudflared )
+                 -cloudflared /tmp/cloudflared -ready-wait 8m )
           if [ -n "${COMMAND:-}" ]; then
             args+=( -command "$COMMAND" )
           else
