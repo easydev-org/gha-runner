@@ -4,9 +4,9 @@
   kind=shell       a line through the agent's OS shell (Windows: cmd.exe)  -> NOT for multi-line/quoting
   kind=cmd         a WHOLE .bat script, run by cmd.exe (Windows only)
   kind=powershell  a WHOLE .ps1 script, run by pwsh (PS7) or powershell.exe
-  kind=bash        a WHOLE bash script, run by bash (Git Bash on Windows)
+  kind=shell       ALWAYS bash (Git Bash on Windows) - the only shell kind
 
-cmd/powershell/bash take `code=` written in a Python triple-quoted string: no shell escaping.
+cmd/powershell take `code=`; shell takes `shell=` - all as Python triple-quoted strings: no escaping.
 On a NON-Windows runner, kind=cmd fails fast (capability 'cmd' is absent) - that is shown on linux too.
 """
 import asyncio
@@ -39,8 +39,7 @@ def win_task():
     return Task("win", os="windows-latest", jobs=(
         Job("cmd", kind="cmd", code=CMD),
         Job("ps", kind="powershell", code=PS),
-        Job("bash", kind="bash", code=BASH),
-        Job("shell", kind="shell", shell="echo shell-line & echo via cmd.exe"),
+        Job("shell", kind="shell", shell="echo shell-line on $(uname -s)"),
     ))
 
 

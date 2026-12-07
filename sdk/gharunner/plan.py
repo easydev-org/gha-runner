@@ -5,7 +5,7 @@ Three objects, no ambiguity:
   Job    - the ONLY executable unit == one agent job (independent process/output). `kind` selects WHAT:
              "shell"   shell=<line>  (ALWAYS run as a BASH script on every OS, incl. Windows)
              "script"  script=<src>, lang=...
-             "python" / "node" / "bash" / "powershell" / "cmd"  (whole scripts, no escaping)
+             "python" / "node" / "powershell" / "cmd"  (whole scripts, no escaping)
              "docker"  action="up"|"down"|"pull"|"run"   (all docker goes through here)
              "file"    action="get"|"put"                (small or large, auto-chosen)
              "release" action="upload"|"download"        (GitHub release assets)
@@ -104,7 +104,7 @@ class Job:
     timeout: int = 900
     retries: int = 0
 
-    KINDS = ("shell", "script", "python", "node", "bash", "powershell", "pwsh", "cmd", "pip", "docker", "file", "release")
+    KINDS = ("shell", "script", "python", "node", "powershell", "pwsh", "cmd", "pip", "docker", "file", "release")
 
     def validate(self) -> None:
         if not self.name:
@@ -124,7 +124,7 @@ class Job:
         if self.kind == "node":
             if not (self.code or self.file):
                 raise ValueError(f"job {self.name!r}: kind=node needs code= or file=")
-        if self.kind in ("bash", "powershell", "pwsh", "cmd"):
+        if self.kind in ("powershell", "pwsh", "cmd"):
             if not (self.code or self.file):
                 raise ValueError(f"job {self.name!r}: kind={self.kind} needs code= (the whole script) or file=")
         if self.kind == "pip":
@@ -466,9 +466,9 @@ def _caps_error(caps: dict, needs: tuple[str, ...] | list[str]) -> str:
 
 
 # A Job kind IMPLIES the capability it needs, so users get fail-fast protection without declaring it.
+# NOTE: "bash" here is a CAPABILITY name (the shell used to run kind=shell), not a job kind.
 _IMPLICIT_CAPS = {"shell": "bash", "python": "python", "pip": "python", "node": "node",
-                  "docker": "docker", "bash": "bash", "powershell": "powershell",
-                  "pwsh": "powershell", "cmd": "cmd"}
+                  "docker": "docker", "powershell": "powershell", "pwsh": "powershell", "cmd": "cmd"}
 
 
 def _task_caps(t: "Task") -> tuple[str, ...]:
@@ -507,10 +507,6 @@ class Runner:
     def python_lang(self) -> str:
         # agentkit lang name; "python3" everywhere it exists, "python" on Windows-only installs.
         return self.caps.get("python_lang") or "python3"
-
-    @property
-    def bash_cmd(self) -> str:
-        return self.caps.get("bash_cmd") or "bash"
 
     @property
     def bash_lang(self) -> str:
@@ -683,15 +679,6 @@ class Scheduler:
                 return await c.run(script=j.code, lang="node", args=list(j.args),
                                    cwd=j.cwd, env=j.env, timeout=j.timeout)
             argv = [r.node_cmd, j.file] + [str(a) for a in j.args]
-            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
-        if j.kind == "bash":
-            # A bash JOB: `code=` is a WHOLE bash script, sent as a script FILE (script+lang) and run
-            # by bash/sh - it is NEVER placed on a shell command line, so $VAR, "quotes", backslashes,
-            # $(...) and newlines are all literal. Write it in a Python triple-quoted string, no escaping.
-            if j.code:
-                return await c.run(script=j.code, lang=r.bash_lang, args=list(j.args),
-                                   cwd=j.cwd, env=j.env, timeout=j.timeout)
-            argv = [r.bash_cmd, j.file] + [str(a) for a in j.args]
             return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
         if j.kind in ("powershell", "pwsh"):
             # A PowerShell JOB: `code=` is a WHOLE .ps1 script, sent as a script FILE and run by

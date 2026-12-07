@@ -32,19 +32,19 @@ def only_if_proto_changed(ctx):
 def build_plan():
     p = Plan()
     p.add(Task("detect", jobs=(
-        Job("diff", kind="bash", code='echo "proto changed: yes"   # pretend: run git diff here'),
+        Job("diff", kind="shell", shell='echo "proto changed: yes"   # pretend: run git diff here'),
     )))
     p.add(Task("regen", needs=("detect",), when=only_if_proto_changed, jobs=(
-        Job("gen", kind="bash", code='echo "regenerating proto code"'),
+        Job("gen", kind="shell", shell='echo "regenerating proto code"'),
     )))
     p.add(Task("build", needs=("regen",), jobs=(
-        Job("b", kind="bash", code='echo "compiling"'),
+        Job("b", kind="shell", shell='echo "compiling"'),
     )))
     p.add(Task("lint", jobs=(
-        Job("l", kind="bash", code='echo "linting"'),
+        Job("l", kind="shell", shell='echo "linting"'),
     )))
     p.add(Task("test", needs=("build",), repeat=3, jobs=(
-        Job("t", kind="bash", code='echo "testing (copy $GITHUB_RUN_ID)"'),
+        Job("t", kind="shell", shell='echo "testing (copy $GITHUB_RUN_ID)"'),
     )))
     # named run sets
     p.preset("check", ["lint", "test"])

@@ -285,14 +285,14 @@ async def test_cmd_absent_fails_fast():
     assert res["t"].failed and "cmd" in res["t"].error, res["t"]
 
 
-async def test_bash_and_powershell_are_script_jobs():
-    # bash/powershell `code=` is sent as a whole SCRIPT (script+lang), never a shell string: tricky
+async def test_shell_and_powershell_are_script_jobs():
+    # shell= / powershell code= is sent as a whole SCRIPT (script+lang), never a shell string: tricky
     # characters must survive verbatim, unchanged.
     o = FakeOrch()
-    tricky_bash = r'''echo "$HOME and $(whoami) with \back\slash and a\ttab"; x="a b"'''
+    tricky_sh = r'''echo "$HOME and $(whoami) with \back\slash and a\ttab"; x="a b"'''
     tricky_ps = r'''Write-Output "C:\path\to\file $env:USERPROFILE `"quoted`""'''
     t = Task("t", jobs=(
-        Job("b", kind="bash", code=tricky_bash),
+        Job("b", kind="shell", shell=tricky_sh),
         Job("p", kind="powershell", code=tricky_ps),
     ))
     res = await Scheduler(o).run(Plan().add(t))
@@ -301,7 +301,7 @@ async def test_bash_and_powershell_are_script_jobs():
     runs = [e for e in log if e[0] == "run"]
     # both went as `script=` (whole source), NOT via a shell line built from the code
     scripts = [e[1] for e in runs]
-    assert any(tricky_bash in sc for sc in scripts), scripts
+    assert any(tricky_sh in sc for sc in scripts), scripts
     assert any(tricky_ps in sc for sc in scripts), scripts
 
 
@@ -383,7 +383,7 @@ def main():
     asyncio.run(test_repeat_runs_task_n_times_in_parallel())
     asyncio.run(test_cmd_kind_is_a_batch_script())
     asyncio.run(test_cmd_absent_fails_fast())
-    asyncio.run(test_bash_and_powershell_are_script_jobs())
+    asyncio.run(test_shell_and_powershell_are_script_jobs())
     asyncio.run(test_probe_runs_for_every_task())
     asyncio.run(test_missing_cap_fails_task_downstream_skipped())
     asyncio.run(test_implicit_caps_from_kind())

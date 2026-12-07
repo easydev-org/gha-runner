@@ -49,7 +49,7 @@ console.log('literal: $HOME $(whoami) "quoted" back\\slash');
 
 def task(name, os_name):
     return Task(name, os=os_name, jobs=(
-        Job("bash", kind="bash", code=BASH),
+        Job("shell", kind="shell", shell=BASH),
         Job("py", kind="python", code=PY),
         Job("js", kind="node", code=JS),
         Job("ps", kind="powershell", code=PS),
