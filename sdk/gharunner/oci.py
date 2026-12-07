@@ -152,34 +152,11 @@ class OCIRegistry:
         return r.headers.get("docker-content-digest", _sha256_bytes(mbody))
 
     async def _upload_blob(self, ref: Ref, path: str, digest: str) -> str:
-        # POST to open a session, then PATCH chunks, then PUT with digest.
-        r = await self._req("POST", f"https://{self.host}/v2/{ref.repo}/blobs/uploads/",
-                            ref.repo, "pull,push")
-        if r.status_code not in (201, 202):
-            raise OCIError(f"upload start {r.status_code}: {r.text[:200]}")
-        loc = r.headers.get("location")
-        if not loc:
-            raise OCIError("no upload location")
-        if loc.startswith("/"):
-            loc = f"https://{self.host}{loc}"
-        with open(path, "rb") as f:
-            while True:
-                chunk = f.read(self.chunk)
-                if not chunk:
-                    break
-                rr = await self._req("PATCH", loc, ref.repo, "pull,push", content=chunk,
-                                     headers={"Content-Type": "application/octet-stream"})
-                if rr.status_code not in (202, 204):
-                    raise OCIError(f"chunk {rr.status_code}: {rr.text[:200]}")
-                loc = rr.headers.get("location", loc)
-                if loc.startswith("/"):
-                    loc = f"https://{self.host}{loc}"
-        sep = "&" if "?" in loc else "?"
-        rr = await self._req("PUT", f"{loc}{sep}digest={digest}", ref.repo, "pull,push",
-                             content=b"", headers={"Content-Type": "application/octet-stream"})
-        if rr.status_code not in (201, 204):
-            raise OCIError(f"blob commit {rr.status_code}: {rr.text[:200]}")
-        return digest
+        # MONOLITHIC upload (same proven path as _upload_blob_bytes / the hello test): one POST to
+        # uploads/?digest=<digest> with the whole body. The old chunked PATCH->PUT session 404'd on ghcr
+        # (BLOB_UPLOAD_INVALID) for a 9 MiB disk. Our artifacts are tens of MiB, so monolithic is fine.
+        data = open(path, "rb").read()
+        return await self._upload_blob_bytes(ref, data, digest)
 
     async def _upload_blob_bytes(self, ref: Ref, data: bytes, digest: str) -> str:
         # small blob: single POST + PUT (monolithic)
