@@ -48,7 +48,7 @@ async def main() -> int:
 
     ok = True
     for name, tr in results.items():
-        js = ", ".join(f"{n}={'ok' if j.ok else 'FAIL'}" for n, j in tr.jobs.items())
+        js = ", ".join(f"{n}={'ok' if j.ok else 'FAIL('+ (j.error or '')[:120] +')'}" for n, j in tr.jobs.items())
         extra = f" downloads={tr.downloads}" if tr.downloads else ""
         print(f"  {name:6s} runner={tr.jobname:18s} ok={tr.ok} [{js}]{extra}")
         # show the python job's printed return value

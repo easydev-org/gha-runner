@@ -460,12 +460,16 @@ class Scheduler:
         sig = frozenset((j.pip, (j.requirements,), (j.setup,)))
         if not sig or sig in r.prepared:
             return ""
+        # Robust pip: try --user, then --break-system-packages (macOS/Homebrew & Debian PEP-668), then plain.
+        pipx = ('if ! python3 -m pip install --user --quiet {p}; then '
+                'if ! python3 -m pip install --user --break-system-packages --quiet {p}; then '
+                'python3 -m pip install --break-system-packages --quiet {p}; fi; fi')
         lines = []
         if j.pip:
-            lines.append("python3 -m pip install --user --quiet " + " ".join(shlex.quote(x) for x in j.pip))
+            lines.append(pipx.format(p=" ".join(shlex.quote(x) for x in j.pip)))
         if j.requirements:
             req = (upload_dest + "/" if upload_dest else "") + j.requirements
-            lines.append(f"python3 -m pip install --user --quiet -r {shlex.quote(req)}")
+            lines.append(pipx.format(p=f"-r {shlex.quote(req)}"))
         if j.setup:
             lines.append(j.setup)
         prep = await r.child.run(shell="set -e\n" + "\n".join(lines), timeout=1800)
