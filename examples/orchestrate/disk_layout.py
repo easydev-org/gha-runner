@@ -28,8 +28,9 @@ async def main() -> int:
 
     print("levels:", plan.levels())
     async with AsyncOrchestrator.from_env() as o:
-        sched = __import__("gharunner.plan", fromlist=["Scheduler"]).Scheduler(o, max_per_os=8)
-        results = await sched.run(plan, idle_timeout=45)
+        from gharunner.plan import Scheduler
+        sched = Scheduler(o, max_per_os=8, idle_timeout=45)
+        results = await sched.run(plan)
 
     # the Runner objects hold the measured caps; map jobname -> caps
     caps_by_job = {r.child.jobname: r.caps for r in sched.runners}
