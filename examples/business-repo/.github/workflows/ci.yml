@@ -1,11 +1,8 @@
 name: ci
 
-# ALL a business repo needs: a script + this tiny workflow. No runner setup, no matrix, no relay, no
-# secret/tunnel logic. The fixed gha-runner action forwards ci.py (and the target OSes) to the dedicated
-# runners repo, which starts the real runners on each OS and drives them. This job only dispatches + waits.
-#
-# It runs on a tiny runner, so it costs almost nothing even though the real work happens on several
-# full-size runners owned by the runners repo.
+# ALL a business repo writes: a Python script + ONE reusable-workflow call. No actions/checkout, no
+# App-token minting, no native actions mixed in - the reusable workflow does all of that on the caller's
+# behalf, then fans the Python script out to the real multi-OS runners.
 
 on:
   push:
@@ -13,23 +10,8 @@ on:
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: mint an app token (auto, no long-lived PAT)
-        id: app
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.RUNNERS_APP_ID }}
-          private-key: ${{ secrets.RUNNERS_APP_PRIVATE_KEY }}
-          owner: easydev-org
-          repositories: gha-runner
-
-      - uses: easydev-org/gha-runner/run@main
-        with:
-          script: ci.py
-          lang: python3
-          targets: ubuntu-latest,macos-latest,windows-latest
-          token: ${{ steps.app.outputs.token }}
+    uses: easydev-org/gha-runner/.github/workflows/reusable-orchestrate.yml@main
+    with:
+      script: ci.py                     # a Python file in THIS repo
+      targets: ubuntu-latest,macos-latest,windows-latest
+    secrets: inherit                    # provides RUNNERS_APP_ID / RUNNERS_APP_PRIVATE_KEY
