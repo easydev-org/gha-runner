@@ -38,12 +38,25 @@ jobs:
           repository: easydev-org/ghactrl
           path: ghactrl
 
+      # EVERY child runner carries the gharunner SDK from the moment it is created: agent-run jobs
+      # inherit this PYTHONPATH, so `python -m gharunner.oci`, kind=file jobs, etc. work on any child
+      # with no per-task upload. This is the "sdk is always present" guarantee.
+      - name: checkout gha-runner (SDK for every child)
+        uses: actions/checkout@v4
+        with:
+          repository: easydev-org/gha-runner
+          path: .sdk
+      - name: install httpx for the SDK's OCI client
+        run: python3 -m pip install --quiet httpx
+
       - uses: actions/setup-go@v5
         with: { go-version: 'stable' }
 
       - uses: easydev-org/ghactrl/action@main
         env:
           GHACTRL_SRC: ${{ github.workspace }}/ghactrl
+          # the SDK on EVERY child job's PYTHONPATH (see the checkout above)
+          PYTHONPATH: ${{ github.workspace }}/.sdk/sdk
         with:
           release: v0.3.0
           label: ${{ inputs.os }}

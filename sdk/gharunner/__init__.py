@@ -267,6 +267,17 @@ class Orchestrator:
         """Measure the runner's capabilities (os/arch/python/node/docker/kvm/mem/disk) on the agent."""
         return self._t.post("/probe", {"jobname": child.jobname})
 
+    def _python_lang(self, child: Child) -> str:
+        """The agentkit lang name for this child's python: "python3" or "python" (Windows). Cached."""
+        if not hasattr(self, "_pylang"):
+            self._pylang = {}
+        if child.jobname not in self._pylang:
+            try:
+                self._pylang[child.jobname] = self.probe(child).get("python_lang") or "python3"
+            except Exception:
+                self._pylang[child.jobname] = "python3"
+        return self._pylang[child.jobname]
+
     def finish(self, child: Child) -> None:
         """Ask the child's agent to exit cleanly (0) so its GitHub run ends SUCCESS, not cancelled."""
         self._t.post("/finish", {"jobname": child.jobname})
@@ -324,17 +335,25 @@ class Orchestrator:
         runner: pass it in the workspace, or set PYTHONPATH; this helper assumes `python -m gharunner.oci`
         is importable (ship the sdk with put_workspace to e.g. `sdk/` and run with PYTHONPATH=sdk).
         """
-        cmd = (f'python3 -m gharunner.oci push {shlex.quote(ref)} {shlex.quote(local_path)} '
-               f'--user {shlex.quote(user)} --password "$GH_TOKEN"')
-        return self.run(child, script=cmd, lang="bash", timeout=timeout, env={"GH_TOKEN": token})
+        # WHOLE SCRIPT run by the child's own python (no shell, no "python3" hardcode, no $VAR quoting),
+        # so it works identically on linux/macOS/Windows. The token comes through env, read inside python.
+        src = (f'import os, runpy, sys\n'
+               f'sys.argv = ["gharunner.oci", "push", {ref!r}, {local_path!r}, "--user", {user!r}, '
+               f'"--password", os.environ["GH_TOKEN"]]\n'
+               f'runpy.run_module("gharunner.oci", run_name="__main__")\n')
+        return self.run(child, script=src, lang=self._python_lang(child), timeout=timeout,
+                        env={"GH_TOKEN": token})
 
     def pull_oci(self, child: Child, ref: str, dest: str, *, token: str,
                  expect_sha256: str = "", user: str = "x-access-token", timeout: int = 3600) -> JobResult:
         """Pull an OCI artifact ON the runner (into dest) with pure-python retries (no oras)."""
-        cmd = (f'python3 -m gharunner.oci pull {shlex.quote(ref)} {shlex.quote(dest)} '
-               f'--user {shlex.quote(user)} --password "$GH_TOKEN"'
-               + (f' --expect-sha256 {shlex.quote(expect_sha256)}' if expect_sha256 else ""))
-        return self.run(child, script=cmd, lang="bash", timeout=timeout, env={"GH_TOKEN": token})
+        extra = (f', "--expect-sha256", {expect_sha256!r}' if expect_sha256 else "")
+        src = (f'import os, runpy, sys\n'
+               f'sys.argv = ["gharunner.oci", "pull", {ref!r}, {dest!r}, "--user", {user!r}, '
+               f'"--password", os.environ["GH_TOKEN"]{extra}]\n'
+               f'runpy.run_module("gharunner.oci", run_name="__main__")\n')
+        return self.run(child, script=src, lang=self._python_lang(child), timeout=timeout,
+                        env={"GH_TOKEN": token})
 
     # ---- GitHub releases (medium files) ----
 

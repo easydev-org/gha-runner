@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import base64
 import shlex
 import time
@@ -732,7 +733,8 @@ class Scheduler:
                            f'printf %s {shlex.quote(b64)} | base64 -d > {shlex.quote(j.dst)}')
                     return await c.run(shell=cmd, timeout=j.timeout)
                 if _looks_like_oci(j.src):
-                    return await c.pull_oci(j.src, j.dst or ".", token=j.token, timeout=j.timeout)
+                    tok = j.token or os.environ.get(j.token_env, "")
+                    return await c.pull_oci(j.src, j.dst or ".", token=tok, timeout=j.timeout)
                 return await c.download(j.src, j.dst, timeout=j.timeout)
             if j.action == "put":
                 import base64 as _b64
@@ -742,7 +744,8 @@ class Scheduler:
                     cmd = (f'mkdir -p "$(dirname {shlex.quote(j.dst)})" && '
                            f'printf %s {shlex.quote(b64)} | base64 -d > {shlex.quote(j.dst)}')
                     return await c.run(shell=cmd, timeout=j.timeout)
-                return await c.push_oci(j.src, j.dst, token=j.token, timeout=j.timeout)
+                tok = j.token or os.environ.get(j.token_env, "")
+                return await c.push_oci(j.src, j.dst, token=tok, timeout=j.timeout)
         if j.kind == "release":
             if j.action == "upload":
                 return await c.push_release(j.src, j.tag, repo=j.repo, timeout=j.timeout)
