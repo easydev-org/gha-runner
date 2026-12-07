@@ -17,6 +17,12 @@ Three objects, no ambiguity:
   Plan   - a DAG of Tasks (cross-runner). The Scheduler runs ready Tasks in parallel, one runner per
            Task, reuses an idle runner for a later Task of the same OS, and releases idle runners.
 
+CAPABILITY PROBE (per Task): once a Task's runner is assigned - and before ANY of its Jobs run - the
+runner is measured on the agent (os/arch/python/node/docker/kvm/mem_gb/disk_gb). The union of
+Task.needs_caps, each Job.needs_caps, and the capabilities implied by job kinds (python/pip->python,
+node->node, docker->docker) is checked; the first miss fails the Task at once (its Jobs are skipped,
+never dispatched) and every downstream Task is SKIPPED without allocating a runner.
+
 So: runner -> runs a Task -> which runs several Jobs (a Job is the observable unit = one agent job, i.e.
 the "step"). Jobs/Steps are never raw scripts written outside this model.
 """
