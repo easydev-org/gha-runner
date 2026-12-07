@@ -19,6 +19,13 @@ on:
         required: false
         type: string
         default: ''
+      targets:
+        description: >-
+          What to run: "all" (default), a preset name, a single Task name, or comma-separated names.
+          The orchestrator reads it as gharunner.targets (env GHA_TARGETS).
+        required: false
+        type: string
+        default: all
 
 permissions:
   actions: write      # orchd dispatches child runs in THIS repo (same repo: GITHUB_TOKEN is enough)
@@ -55,6 +62,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SCRIPT: ${{ inputs.script }}
+          GHA_TARGETS: ${{ inputs.targets }}
           PYTHONPATH: ${{ github.workspace }}/sdk
           RELAY: ${{ inputs.relay }}
           # The shared relay's operator key comes from a SECRET - never a plaintext input, never in the

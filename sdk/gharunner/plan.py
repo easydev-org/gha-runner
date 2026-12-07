@@ -1014,7 +1014,21 @@ async def _pull(child: AsyncChild, path: str) -> bytes:
     return base64.b64decode(res.text.strip())
 
 
-async def _plan_run(self: Plan, orch: AsyncOrchestrator, targets="all", **sched_kw) -> dict[str, TaskRun]:
+def _targets_from_env() -> str | list[str]:
+    """The dispatch target(s) from GHA_TARGETS (set by the workflow `targets` input), comma-separated.
+    Empty / unset -> "all"."""
+    raw = (__import__("os").environ.get("GHA_TARGETS") or "").strip()
+    if not raw:
+        return "all"
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    return parts[0] if len(parts) == 1 else parts
+
+
+async def _plan_run(self: Plan, orch: AsyncOrchestrator, targets=None, **sched_kw) -> dict[str, TaskRun]:
+    """Run the Plan. `targets` picks a run set; when omitted it comes from GHA_TARGETS (the workflow's
+    `targets` input), falling back to "all"."""
+    if targets is None:
+        targets = _targets_from_env()
     return await Scheduler(orch, **sched_kw).run(self, targets=targets)
 
 
