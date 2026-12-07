@@ -63,4 +63,4 @@ jobs:
           max-runtime: ${{ inputs.max-runtime }}
           max-seconds: "660"
           max-downtime: "60"
-          sudo: "true"   # run the agent (and therefore every guest job) as root: chroot/mkfs//dev/kvm
+          sudo: "false"
