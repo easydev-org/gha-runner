@@ -8,7 +8,7 @@ from gharunner.plan import Plan, Task, Job, Scheduler
 DEFAULT_CAPS = {"os": "linux", "arch": "amd64", "python": True, "python_cmd": "python3",
                 "python_lang": "python3", "node": True, "node_cmd": "node", "docker": True,
                 "bash": True, "bash_cmd": "bash", "pwsh": True, "pwsh_cmd": "pwsh",
-                "powershell": True, "winps": False, "winps_cmd": "",
+                "powershell": True, "winps": False, "winps_cmd": "", "cmd": True, "cmd_cmd": "cmd",
                 "kvm": True, "mem_gb": 16.0, "disk_gb": 50.0}
 
 
@@ -268,6 +268,23 @@ async def test_repeat_runs_task_n_times_in_parallel():
     assert len(o.spawned) == 3, o.spawned
 
 
+async def test_cmd_kind_is_a_batch_script():
+    o = FakeOrch()
+    tricky = 'echo %USERPROFILE% & echo "quoted ^& ampersand" && echo done\r\n'
+    t = Task("t", jobs=(Job("c", kind="cmd", code=tricky),))
+    res = await Scheduler(o).run(Plan().add(t))
+    assert res["t"].ok, res["t"]
+    scripts = [e[1] for e in o.children[0].log if e[0] == "run"]
+    assert any(tricky in sc for sc in scripts), scripts          # sent verbatim as a .bat script
+
+
+async def test_cmd_absent_fails_fast():
+    o = FakeOrch(caps={"cmd": False})
+    t = Task("t", jobs=(Job("c", kind="cmd", code="echo hi"),))
+    res = await Scheduler(o).run(Plan().add(t))
+    assert res["t"].failed and "cmd" in res["t"].error, res["t"]
+
+
 async def test_bash_and_powershell_are_script_jobs():
     # bash/powershell `code=` is sent as a whole SCRIPT (script+lang), never a shell string: tricky
     # characters must survive verbatim, unchanged.
@@ -364,6 +381,8 @@ def main():
     asyncio.run(test_when_skips_task_and_downstream())
     asyncio.run(test_when_true_runs())
     asyncio.run(test_repeat_runs_task_n_times_in_parallel())
+    asyncio.run(test_cmd_kind_is_a_batch_script())
+    asyncio.run(test_cmd_absent_fails_fast())
     asyncio.run(test_bash_and_powershell_are_script_jobs())
     asyncio.run(test_probe_runs_for_every_task())
     asyncio.run(test_missing_cap_fails_task_downstream_skipped())

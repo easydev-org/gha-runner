@@ -44,7 +44,7 @@ def build_plan():
         Job("l", kind="bash", code='echo "linting"'),
     )))
     p.add(Task("test", needs=("build",), repeat=3, jobs=(
-        Job("t", kind="bash", code='echo "testing on $("uname -s 2>/dev/null || echo unknown)"'),
+        Job("t", kind="bash", code='echo "testing (copy $GITHUB_RUN_ID)"'),
     )))
     # named run sets
     p.preset("check", ["lint", "test"])

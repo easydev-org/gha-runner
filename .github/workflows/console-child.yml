@@ -45,7 +45,7 @@ jobs:
         env:
           GHACTRL_SRC: ${{ github.workspace }}/ghactrl
         with:
-          release: v0.2.0
+          release: v0.3.0
           label: ${{ inputs.os }}
           max-runtime: ${{ inputs.max-runtime }}
           max-seconds: "660"

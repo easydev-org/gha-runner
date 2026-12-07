@@ -103,7 +103,7 @@ class Job:
     timeout: int = 900
     retries: int = 0
 
-    KINDS = ("shell", "script", "python", "node", "bash", "powershell", "pwsh", "pip", "docker", "file", "release")
+    KINDS = ("shell", "script", "python", "node", "bash", "powershell", "pwsh", "cmd", "pip", "docker", "file", "release")
 
     def validate(self) -> None:
         if not self.name:
@@ -123,7 +123,7 @@ class Job:
         if self.kind == "node":
             if not (self.code or self.file):
                 raise ValueError(f"job {self.name!r}: kind=node needs code= or file=")
-        if self.kind in ("bash", "powershell", "pwsh"):
+        if self.kind in ("bash", "powershell", "pwsh", "cmd"):
             if not (self.code or self.file):
                 raise ValueError(f"job {self.name!r}: kind={self.kind} needs code= (the whole script) or file=")
         if self.kind == "pip":
@@ -432,7 +432,7 @@ def _cap_error(caps: dict, need: str) -> str:
     """
     req = need.strip()
     low = req.lower()
-    if low in ("docker", "kvm", "python", "node", "bash", "powershell", "pwsh"):
+    if low in ("docker", "kvm", "python", "node", "bash", "powershell", "pwsh", "cmd"):
         return "" if caps.get(low) else f"missing capability {low!r}"
     # numeric thresholds against measured memory / disk (disk = the default workspace drive).
     ranges = {
@@ -466,7 +466,7 @@ def _caps_error(caps: dict, needs: tuple[str, ...] | list[str]) -> str:
 
 # A Job kind IMPLIES the capability it needs, so users get fail-fast protection without declaring it.
 _IMPLICIT_CAPS = {"python": "python", "pip": "python", "node": "node", "docker": "docker",
-                  "bash": "bash", "powershell": "powershell", "pwsh": "powershell"}
+                  "bash": "bash", "powershell": "powershell", "pwsh": "powershell", "cmd": "cmd"}
 
 
 def _task_caps(t: "Task") -> tuple[str, ...]:
@@ -523,6 +523,10 @@ class Runner:
     def ps_lang(self) -> str:
         # prefer PowerShell 7 (pwsh, cross-platform); fall back to Windows PowerShell on Windows.
         return "pwsh" if self.caps.get("pwsh") else "powershell"
+
+    @property
+    def cmd_cmd(self) -> str:
+        return self.caps.get("cmd_cmd") or "cmd"
 
 
 
@@ -691,6 +695,15 @@ class Scheduler:
                 return await c.run(script=j.code, lang=r.ps_lang, args=list(j.args),
                                    cwd=j.cwd, env=j.env, timeout=j.timeout)
             argv = [r.ps_cmd, "-NoProfile", "-File", j.file] + [str(a) for a in j.args]
+            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
+        if j.kind == "cmd":
+            # A Windows cmd.exe JOB (classic batch). `code=` is a WHOLE .bat script, sent as a file and
+            # run by cmd.exe - never on a command line, so %VAR%, quotes, ^, & and newlines are literal.
+            # (Windows only: the capability probe implies 'cmd', which is absent elsewhere -> fail-fast.)
+            if j.code:
+                return await c.run(script=j.code, lang="cmd", args=list(j.args),
+                                   cwd=j.cwd, env=j.env, timeout=j.timeout)
+            argv = [r.cmd_cmd, "/d", "/s", "/c", j.file] + [str(a) for a in j.args]
             return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
         if j.kind == "pip":
             # A dedicated "install libraries" job. argv (no shell), robust across PEP-668
