@@ -3,7 +3,7 @@ name: orchestrate
 # ============================ THE reusable workflow (plan mode) ============================
 #
 # A business repo calls THIS once and writes ONLY Python. It points `path` at a FOLDER in its repo; we
-# pip-install the gharunner SDK, put that folder on PYTHONPATH, and run its entry script. The script uses
+# put the gharunner SDK + the folder on PYTHONPATH and run the folder's entry script. The script uses
 # the declarative Plan/Task/Job API to decide WHICH runners to spawn on WHICH OS - the workflow itself
 # names no runner. Nothing else in YAML: no actions/checkout, no App-token step, no targets list.
 #
@@ -86,13 +86,13 @@ jobs:
           path: .gha/ghactrl
 
       # 3) install the gharunner SDK so the caller's script can `import gharunner`.
-      - name: install gharunner SDK
+      - name: locate gharunner SDK
+        id: sdk
         run: |
           set -euo pipefail
-          if [ -d "$GITHUB_WORKSPACE/sdk/gharunner" ]; then SDK="$GITHUB_WORKSPACE/sdk"
-          else SDK="$GITHUB_WORKSPACE/.gha/factory/sdk"; fi
-          pip install --quiet "$SDK"
-          echo "installed gharunner from $SDK"
+          # the SDK is a plain package dir (no setup.py); it is used via PYTHONPATH, not pip.
+          if [ -d "$GITHUB_WORKSPACE/sdk/gharunner" ]; then echo "dir=$GITHUB_WORKSPACE/sdk" >> "$GITHUB_OUTPUT"
+          else echo "dir=$GITHUB_WORKSPACE/.gha/factory/sdk" >> "$GITHUB_OUTPUT"; fi
 
       - uses: actions/setup-go@v5
         with: { go-version: 'stable' }
@@ -108,7 +108,7 @@ jobs:
         working-directory: .gha/ghactrl
         run: CGO_ENABLED=0 go build -o /tmp/orchd ./cmd/orchd
 
-      # 4) run the caller's folder as an orchestration: orchd owns relay+tunnel+dispatch; the script
+      # 4) run the caller folder as an orchestration: orchd owns relay+tunnel+dispatch; the script
       #    (entry, with `path` on PYTHONPATH so it can import sibling modules) drives it via GHA_CONTROL.
       - name: run the python orchestrator
         env:
@@ -124,7 +124,7 @@ jobs:
           SRC="$GITHUB_WORKSPACE/$SCRIPT_DIR"
           ENTRY_PATH="$SRC/$ENTRY"
           if [ ! -s "$ENTRY_PATH" ]; then echo "::error::entry '$ENTRY_PATH' not found"; exit 2; fi
-          export PYTHONPATH="$SRC:$GITHUB_WORKSPACE/.gha/factory/sdk"
+          export PYTHONPATH="$SRC:${{ steps.sdk.outputs.dir }}"
 
           extra=( -relay "$RELAY" -repo "$FACTORY_REPO" -workflow console-child.yml -ref main )
           [ -n "${OPKEY:-}" ] && extra+=( -opkey "$OPKEY" )
