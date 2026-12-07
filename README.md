@@ -7,7 +7,7 @@ runners, and ONE reusable workflow that every business repo calls - writing only
 business repo                        gha-runner (this repo)
 ─────────────                        ──────────────────────
 ci.py  (your script)                 run-script.yml
-ci.yml ─ uses: .../reusable-orchestrate.yml@main ──dispatch──▶  orchestrate job:
+ci.yml ─ uses: .../orchestrate.yml@main ──dispatch──▶  orchestrate job:
            (script contents +            • checkout + build ghactrl's orchestrator
             targets + app token)         • start relay (in-process)
                                          • cloudflared QUICK TUNNEL (public wss://)
@@ -26,8 +26,8 @@ action with native actions is not supported: the reusable workflow is the only e
 
 ```
 your-repo/
-├── ci.py                          # the Python orchestration script
-└── .github/workflows/ci.yml       # ONE reusable-workflow call
+├── ci.py                          # THE orchestration (defines every Task; pick a subset per dispatch)
+└── .github/workflows/ci.yml       # ONE reusable-workflow call (path: ., targets: <subset>)
 ```
 
 See [`examples/business-repo/`](examples/business-repo) for both. The workflow is just:
@@ -35,15 +35,16 @@ See [`examples/business-repo/`](examples/business-repo) for both. The workflow i
 ```yaml
 jobs:
   ci:
-    uses: easydev-org/gha-runner/.github/workflows/reusable-orchestrate.yml@main
+    uses: easydev-org/gha-runner/.github/workflows/orchestrate.yml@main
     with:
-      script: ci.py
-      targets: ubuntu-latest,macos-latest,windows-latest
+      path: .            # the folder holding ci.py (+ any modules/data it imports)
+      targets: all       # which Tasks/Presets to run: all | name | a,b
     secrets: inherit
 ```
 
-No `actions/checkout`, no `actions/create-github-app-token`, no native actions: the reusable workflow
-does all of that for you.
+No `actions/checkout`, no `actions/create-github-app-token`, no native actions, and no runner labels in
+YAML: the **OSes live in `ci.py`** (`Task(os="ubuntu-latest")`), and `targets` only selects WHICH Tasks to
+run on this dispatch. One repo = one `ci.py` defining every Task; trigger a subset by name.
 
 ## The token (automatic, no long-lived PAT)
 
@@ -62,7 +63,7 @@ One-time setup:
 
 | | business repo | gha-runner |
 |---|---|---|
-| workflow | `uses: .../reusable-orchestrate.yml@main` | `reusable-orchestrate.yml`, `run-script.yml`, `console-child.yml` |
+| workflow | `uses: .../orchestrate.yml@main` | `orchestrate.yml`, `run-script.yml`, `console-child.yml` |
 | script | `ci.py` (any language the agent runs) | — (received over the agent) |
 | relay / tunnel / secret / fan-out | **none** | **all of it** |
 | token | app token scoped to gha-runner | own `GITHUB_TOKEN` |

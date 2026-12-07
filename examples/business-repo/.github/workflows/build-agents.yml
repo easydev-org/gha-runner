@@ -8,8 +8,8 @@ on:
 
 jobs:
   build:
-    uses: easydev-org/gha-runner/.github/workflows/reusable-orchestrate.yml@main
+    uses: easydev-org/gha-runner/.github/workflows/orchestrate.yml@main
     with:
-      script: examples/build-agent/build.py
+      path: examples/build-agent
       targets: ubuntu-latest,ubuntu-26.04-arm,windows-latest,windows-11-arm,macos-latest,macos-26-intel
     secrets: inherit
