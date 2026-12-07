@@ -449,3 +449,10 @@ class AsyncOrchestrator:
 
     async def cancel_all(self) -> None:
         await self._run(self._sync.cancel_all)
+
+
+# Declarative layer (kept in a submodule to avoid import cost when unused).
+try:
+    from .plan import Plan, Task, TaskRun, Runner, Scheduler  # noqa: F401
+except Exception:  # pragma: no cover
+    pass
