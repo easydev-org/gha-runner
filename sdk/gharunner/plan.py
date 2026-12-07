@@ -88,6 +88,10 @@ class Job:
     requirements: str = ""   # a requirements.txt inside the Task upload (relative path)
     setup: str = ""          # any one-time shell line (e.g. "pip install -e ci/lib", apt-get ...)
 
+    # required environment capabilities, checked on the runner BEFORE the job runs. Missing -> the job
+    # (and its Task) fail immediately instead of dying halfway. e.g. ("docker",), ("kvm","python").
+    needs_caps: tuple[str, ...] = ()
+
     # ordering / retry
     needs: tuple[str, ...] = ()
     timeout: int = 900
@@ -156,6 +160,7 @@ class Task:
     upload_dest: str = ""
     download: tuple[str, ...] = ()   # runner paths pulled back to the orchestrator after the Task
     needs: tuple[str, ...] = ()      # other TASKS in the Plan
+    needs_caps: tuple[str, ...] = () # capabilities this Task requires on its runner
     fails_fast: bool = True
 
     # (install moved to the JOB: only a runner that runs a job needing libs installs them)
@@ -243,10 +248,15 @@ class TaskRun:
     jobs: dict[str, JobRun] = field(default_factory=dict)
     downloads: list[str] = field(default_factory=list)  # local paths pulled back
     error: str = ""
+    skipped: bool = False  # an upstream Task failed, so this one never ran (distinct from failed)
+
+    @property
+    def failed(self) -> bool:
+        return not self.skipped and (self.error != "" or not all(j.ok for j in self.jobs.values()))
 
     @property
     def ok(self) -> bool:
-        return self.error == "" and all(j.ok for j in self.jobs.values())
+        return not self.skipped and self.error == "" and all(j.ok for j in self.jobs.values())
 
 
 # ============================ Plan ============================
@@ -333,6 +343,59 @@ class Plan:
         return out
 
 
+# ============================ capabilities ============================
+
+def _cap_error(caps: dict, need: str) -> str:
+    """Check ONE capability requirement against a measured `caps` dict. Returns "" if satisfied, else a
+    human string saying what is missing. Grammar:
+        "docker" | "kvm" | "python" | "node"        -> the boolean capability must be true
+        "mem_gb>=N"  / "mem>=N"                     -> measured RAM (GB) at least N
+        "disk_gb>=N" / "disk>=N"                    -> measured free disk (GB) at least N
+    """
+    req = need.strip()
+    low = req.lower()
+    if low in ("docker", "kvm", "python", "node"):
+        return "" if caps.get(low) else f"missing capability {low!r}"
+    for key in ("mem_gb", "mem", "disk_gb", "disk"):
+        for op in (">=", ">", "<=", "<"):
+            if low.startswith(key + op):
+                try:
+                    want = float(low[len(key) + len(op):].strip())
+                except ValueError:
+                    return f"bad capability {req!r}"
+                have = caps.get("mem_gb" if key.startswith("mem") else "disk_gb", 0) or 0
+                ok = {">=": have >= want, ">": have > want,
+                      "<=": have <= want, "<": have < want}[op]
+                if ok:
+                    return ""
+                return f"needs {key.replace('_gb','')} {op} {want:g}GB but runner has {have:g}GB"
+    return f"unknown capability {req!r}"
+
+
+def _caps_error(caps: dict, needs: tuple[str, ...] | list[str]) -> str:
+    """First unmet requirement, or "" when all are satisfied."""
+    for n in needs or ():
+        e = _cap_error(caps, n)
+        if e:
+            return e
+    return ""
+
+
+# A Job kind IMPLIES the capability it needs, so users get fail-fast protection without declaring it.
+_IMPLICIT_CAPS = {"python": "python", "pip": "python", "node": "node", "docker": "docker"}
+
+
+def _task_caps(t: "Task") -> tuple[str, ...]:
+    """The union of explicit needs_caps (Task + each Job) and the capabilities implied by job kinds."""
+    need: list[str] = list(t.needs_caps)
+    for j in t.jobs:
+        need += list(j.needs_caps)
+        imp = _IMPLICIT_CAPS.get(j.kind)
+        if imp:
+            need.append(imp)
+    return tuple(dict.fromkeys(need))  # ordered, de-duplicated
+
+
 # ============================ Runner ============================
 
 @dataclass
@@ -344,6 +407,20 @@ class Runner:
     tasks: int = 0
     uploaded: Workspace | None = None
     prepared: frozenset = frozenset()   # setup "signature" already applied on this runner
+    caps: dict = field(default_factory=dict)  # measured capabilities for the CURRENT Task (per-Task probe)
+
+    @property
+    def python_cmd(self) -> str:
+        return self.caps.get("python_cmd") or "python3"
+
+    @property
+    def node_cmd(self) -> str:
+        return self.caps.get("node_cmd") or "node"
+
+    @property
+    def python_lang(self) -> str:
+        # agentkit lang name; "python3" everywhere it exists, "python" on Windows-only installs.
+        return self.caps.get("python_lang") or "python3"
 
 
 # ============================ Scheduler ============================
@@ -401,6 +478,17 @@ class Scheduler:
                 if now - r.last_active > self.idle_timeout:
                     await self._finish(r)
 
+    async def _probe(self, r: Runner) -> dict:
+        """Measure this runner's capabilities ON the agent. Called for EVERY Task, after the runner is
+        assigned and before any of its Jobs run, so a missing capability is caught up front."""
+        try:
+            caps = await r.child.probe()
+        except Exception as e:  # noqa: BLE001
+            return {"error": f"probe failed: {e}"}
+        if "error" in caps and caps.get("error"):
+            return {"error": caps["error"]}
+        return caps
+
     # ---- dispatch one Job to the child ----
     async def _dispatch(self, r: Runner, j: Job) -> JobResult:
         c = r.child
@@ -410,45 +498,51 @@ class Scheduler:
             return await c.run(script=j.script, lang=j.lang, args=list(j.args), cwd=j.cwd,
                                env=j.env, timeout=j.timeout)
         if j.kind == "python":
-            # A python JOB, like a shell job but python. Several natural forms:
-            #   code="..."            -> python3 -c "..."
-            #   file="ci/x.py"        -> python3 ci/x.py [args]
+            # A python JOB, like a shell job but python. We pass a COMPLETE SCRIPT to the agent
+            # (script+lang) or an argv - NOT a POSIX shell line - so the exact same job runs on
+            # linux/mac (bash) and windows (cmd.exe) with identical quoting. Forms:
+            #   code="..."            -> run the inline source
+            #   file="ci/x.py"        -> run that file (args appended)
             #   file="ci/x.py",func="f",kwargs={} -> import the file and CALL f(**kwargs)
             #   call="pkg.mod:f"      -> import an installed module and call f(**kwargs)
             if j.code:
-                cmd = "python3 -c " + shlex.quote(j.code)
-                if j.args:
-                    cmd += " " + " ".join(shlex.quote(a) for a in j.args)
-            elif j.file and not (j.func or j.call):
-                cmd = "python3 " + shlex.quote(j.file) + ((" " + " ".join(shlex.quote(a) for a in j.args)) if j.args else "")
+                # inline source, run as a script file
+                return await c.run(script=j.code, lang=r.python_lang, args=list(j.args),
+                                   cwd=j.cwd, env=j.env, timeout=j.timeout)
+            if j.file and not (j.func or j.call):
+                # plain file: run it directly (args appended)
+                argv = [r.python_cmd, j.file] + [str(a) for a in j.args]
+                return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
+            # file+func or call="pkg:func": a fixed bootstrap imports and CALLS the function
+            if j.file:
+                mod, fn, mode = j.file, j.func, "file"
             else:
-                if j.file:
-                    mod, fn, mode = j.file, j.func, "file"
-                else:
-                    mod, _, fn = j.call.partition(":")
-                    mode = "call"
-                argv = [mode, mod, fn, json.dumps(j.kwargs)]
-                cmd = ("python3 -c " + shlex.quote(_PY_BOOT) + " " +
-                       " ".join(shlex.quote(a) for a in argv))
-            return await c.run(shell=cmd, cwd=j.cwd, env=j.env, timeout=j.timeout)
+                mod, _, fn = j.call.partition(":")
+                mode = "call"
+            boot_args = [mode, mod, fn, json.dumps(j.kwargs)]
+            return await c.run(script=_PY_BOOT, lang=r.python_lang, args=boot_args,
+                               cwd=j.cwd, env=j.env, timeout=j.timeout)
         if j.kind == "node":
             if j.code:
-                cmd = "node -e " + shlex.quote(j.code)
-                if j.args:
-                    cmd += " " + " ".join(shlex.quote(a) for a in j.args)
-            else:
-                cmd = "node " + shlex.quote(j.file) + ((" " + " ".join(shlex.quote(a) for a in j.args)) if j.args else "")
-            return await c.run(shell=cmd, cwd=j.cwd, env=j.env, timeout=j.timeout)
+                return await c.run(script=j.code, lang="node", args=list(j.args),
+                                   cwd=j.cwd, env=j.env, timeout=j.timeout)
+            argv = [r.node_cmd, j.file] + [str(a) for a in j.args]
+            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
         if j.kind == "pip":
-            # A dedicated "install libraries" job. Robust across PEP-668 (macOS/Homebrew, Debian):
-            # --user, then --user --break-system-packages, then --break-system-packages.
-            pkgs = " ".join(shlex.quote(x) for x in j.packages)
+            # A dedicated "install libraries" job. argv (no shell), robust across PEP-668
+            # (macOS/Homebrew, Debian) and identical on Windows: try --user, then
+            # --user --break-system-packages, then --break-system-packages.
+            base = [r.python_cmd, "-m", "pip", "install", "--quiet"]
+            target = list(j.packages)
             if j.requirements:
-                pkgs = (pkgs + " " if pkgs else "") + "-r " + shlex.quote(j.requirements)
-            base = "python3 -m pip install --quiet "
-            shell = (f"{base}--user {pkgs} || {base}--user --break-system-packages {pkgs} "
-                     f"|| {base}--break-system-packages {pkgs}")
-            return await c.run(shell=shell, cwd=j.cwd, env=j.env, timeout=j.timeout)
+                target += ["-r", j.requirements]
+            last = None
+            for flags in (["--user"], ["--user", "--break-system-packages"], ["--break-system-packages"]):
+                res = await c.run(argv=base + flags + target, cwd=j.cwd, env=j.env, timeout=j.timeout)
+                if res.ok:
+                    return res
+                last = res
+            return last
         if j.kind == "docker":
             if j.action == "down":
                 return await c.docker_compose_down(j.dir, timeout=j.timeout)
@@ -457,10 +551,14 @@ class Scheduler:
             if j.action == "pull":
                 return await c.pull_image(j.image, timeout=j.timeout)
             if j.action == "run":
-                vols = " ".join(f"-v {shlex.quote(v)}" for v in j.volumes)
-                extra = " ".join(shlex.quote(a) for a in j.docker_args)
-                cmd = f"docker run --rm {vols} {extra} {shlex.quote(j.image)} {j.command}".strip()
-                return await c.run(shell=cmd, cwd=j.cwd, env=j.env, timeout=j.timeout)
+                argv = ["docker", "run", "--rm"]
+                for v in j.volumes:
+                    argv += ["-v", v]
+                argv += list(j.docker_args)
+                argv.append(j.image)
+                if j.command:
+                    argv += shlex.split(j.command)
+                return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
         if j.kind == "file":
             if j.action == "get":
                 if j.content or (j.src and not _looks_like_url(j.src) and not _looks_like_oci(j.src)):
@@ -491,25 +589,29 @@ class Scheduler:
 
     async def _install(self, r: Runner, j: Job, upload_dest: str) -> str:
         """Install this JOB's declared libs on this runner, once per (runner, signature). Returns "" or an
-        error string. Called only by the job that needs it, so runners that never run it never install."""
+        error string. Called only by the job that needs it, so runners that never run it never install.
+        pip goes through argv (platform-portable, no shell quoting); `setup` is a shell line run verbatim
+        through the runner's own shell (the caller opts into that by writing shell)."""
         sig = frozenset((j.pip, (j.requirements,), (j.setup,)))
         if not sig or sig in r.prepared:
             return ""
-        # Robust pip: try --user, then --break-system-packages (macOS/Homebrew & Debian PEP-668), then plain.
-        pipx = ('if ! python3 -m pip install --user --quiet {p}; then '
-                'if ! python3 -m pip install --user --break-system-packages --quiet {p}; then '
-                'python3 -m pip install --break-system-packages --quiet {p}; fi; fi')
-        lines = []
-        if j.pip:
-            lines.append(pipx.format(p=" ".join(shlex.quote(x) for x in j.pip)))
+        target = list(j.pip)
         if j.requirements:
-            req = (upload_dest + "/" if upload_dest else "") + j.requirements
-            lines.append(pipx.format(p=f"-r {shlex.quote(req)}"))
+            target += ["-r", (upload_dest + "/" if upload_dest else "") + j.requirements]
+        if target:
+            base = [r.python_cmd, "-m", "pip", "install", "--quiet"]
+            res = None
+            for flags in (["--user"], ["--user", "--break-system-packages"], ["--break-system-packages"]):
+                res = await r.child.run(argv=base + flags + target, timeout=1800)
+                if res.ok:
+                    break
+            if res is None or not res.ok:
+                err = f"install failed (exit {res.exit if res else '?'}): {(res.text[-500:] if res else '')}"
+                return err
         if j.setup:
-            lines.append(j.setup)
-        prep = await r.child.run(shell="set -e\n" + "\n".join(lines), timeout=1800)
-        if not prep.ok:
-            return f"install failed (exit {prep.exit}): {prep.text[-500:]}"
+            prep = await r.child.run(shell=j.setup, timeout=1800)
+            if not prep.ok:
+                return f"setup failed (exit {prep.exit}): {prep.text[-500:]}"
         r.prepared = r.prepared | {sig}
         return ""
 
@@ -534,6 +636,27 @@ class Scheduler:
 
     async def _run_task(self, r: Runner, t: Task) -> TaskRun:
         tr = TaskRun(task=t.name, os=t.os, jobname=r.child.jobname)
+
+        # 1) CAPABILITY PROBE: this runner was just assigned to THIS Task. Measure what it can actually
+        # do (os/arch/python/node/docker/kvm/mem/disk) BEFORE running any Job. If a required capability
+        # is missing, fail this Task immediately (its Jobs are marked skipped, never run); the run loop
+        # then skips every downstream Task. Better to stop here than to discover it halfway through.
+        caps = await self._probe(r)
+        r.caps = caps
+        if caps.get("error"):
+            tr.error = f"capability probe failed: {caps['error']}"
+            for j in t.jobs:
+                tr.jobs[j.name] = JobRun(job=j.name, jobname=r.child.jobname, kind=j.kind,
+                                         error="skipped (probe failed)")
+            return tr
+        miss = _caps_error(caps, _task_caps(t))
+        if miss:
+            tr.error = f"capability not met: {miss}"
+            for j in t.jobs:
+                tr.jobs[j.name] = JobRun(job=j.name, jobname=r.child.jobname, kind=j.kind,
+                                         error=f"skipped ({miss})")
+            return tr
+
         ws = t.workspace
         if ws is not None and r.uploaded is not ws:
             try:
@@ -599,11 +722,26 @@ class Scheduler:
             finally:
                 self._release(r)
 
+        def upstream_failed(t: Task) -> str:
+            for d in t.needs:
+                r = self.results.get(d)
+                if r is not None and not r.ok:
+                    return d
+            return ""
+
         while pending or inflight:
             for t in plan.ready(set(self.results)):
-                if t.name in pending:
-                    pending.discard(t.name)
-                    inflight[t.name] = asyncio.create_task(run_one(t))
+                if t.name not in pending:
+                    continue
+                pending.discard(t.name)
+                dep = upstream_failed(t)
+                if dep:
+                    # A dependency failed (or was skipped): do NOT allocate a runner. Fail fast.
+                    self.results[t.name] = TaskRun(
+                        task=t.name, os=t.os, jobname="", skipped=True,
+                        error=f"skipped (dependency {dep!r} did not succeed)")
+                    continue
+                inflight[t.name] = asyncio.create_task(run_one(t))
             if not inflight:
                 for name in pending:
                     self.results[name] = TaskRun(task=name, os=plan[name].os, jobname="",

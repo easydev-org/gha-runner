@@ -256,11 +256,16 @@ class Orchestrator:
         return r.get("written", 0)
 
     def run(self, child: Child, *, shell: str = "", script: str = "", lang: str = "python3",
-            args: list[str] | None = None, cwd: str = "", env: dict | None = None,
-            timeout: int = 600) -> JobResult:
-        body = {"shell": shell, "script": script, "lang": lang, "args": args or [],
-                "cwd": cwd, "env": [f"{k}={v}" for k, v in (env or {}).items()], "timeout": timeout}
+            argv: list[str] | None = None, args: list[str] | None = None, cwd: str = "",
+            env: dict | None = None, timeout: int = 600) -> JobResult:
+        body = {"shell": shell, "script": script, "lang": lang, "argv": argv or [],
+                "args": args or [], "cwd": cwd,
+                "env": [f"{k}={v}" for k, v in (env or {}).items()], "timeout": timeout}
         return JobResult.from_dict(self._t.post("/run", {"jobname": child.jobname}, body))
+
+    def probe(self, child: Child) -> dict:
+        """Measure the runner's capabilities (os/arch/python/node/docker/kvm/mem/disk) on the agent."""
+        return self._t.post("/probe", {"jobname": child.jobname})
 
     def finish(self, child: Child) -> None:
         """Ask the child's agent to exit cleanly (0) so its GitHub run ends SUCCESS, not cancelled."""
@@ -384,6 +389,9 @@ class AsyncChild:
     async def run(self, **kw) -> JobResult:
         return await self._o._run(lambda: self._o._sync.run(self._c, **kw))
 
+    async def probe(self) -> dict:
+        return await self._o._run(self._o._sync.probe, self._c)
+
     async def docker_compose_up(self, dir: str, **kw) -> JobResult:
         return await self._o._run(lambda: self._o._sync.docker_compose_up(self._c, dir, **kw))
 
@@ -439,6 +447,8 @@ class AsyncOrchestrator:
 
     async def info(self) -> dict: return await self._run(self._sync.info)
     async def agents(self) -> list[dict]: return await self._run(self._sync.agents)
+    async def probe(self, child: "AsyncChild") -> dict:
+        return await self._run(self._sync.probe, child._c)
 
     async def spawn(self, target: str) -> AsyncChild:
         c = await self._run(self._sync.spawn, target)

@@ -4,15 +4,25 @@ from gharunner import JobResult
 from gharunner.plan import Plan, Task, Job, Scheduler
 
 
+# Default capabilities a fake runner reports (all present, plenty of RAM/disk).
+DEFAULT_CAPS = {"os": "linux", "arch": "amd64", "python": True, "python_cmd": "python3",
+                "python_lang": "python3", "node": True, "node_cmd": "node", "docker": True,
+                "kvm": True, "mem_gb": 16.0, "disk_gb": 50.0}
+
+
 class FakeChild:
-    def __init__(self, os, jobname):
+    def __init__(self, os, jobname, caps=None):
         self.os, self.jobname, self.target = os, jobname, os
         self.log = []
+        self.caps = dict(DEFAULT_CAPS, os=os, **(caps or {}))
     async def wait_ready(self, timeout=300): return self
     async def put_workspace(self, ws, dest=""): self.log.append(("put_workspace", dest)); return len(ws)
     async def run(self, **kw):
-        await asyncio.sleep(0.005); self.log.append(("run", kw.get("shell") or kw.get("script") or ""))
+        await asyncio.sleep(0.005)
+        arg = kw.get("shell") or kw.get("script") or (" ".join(kw.get("argv") or []))
+        self.log.append(("run", arg))
         return JobResult(exit=0, output=["x"], results=["ok"])
+    async def probe(self): self.log.append(("probe", "")); return dict(self.caps)
     async def docker_compose_up(self, d, **kw): self.log.append(("compose_up", d)); return JobResult(exit=0)
     async def docker_compose_down(self, d, **kw): self.log.append(("compose_down", d)); return JobResult(exit=0)
     async def pull_image(self, img, **kw): self.log.append(("image", img)); return JobResult(exit=0)
@@ -26,10 +36,10 @@ class FakeChild:
 
 
 class FakeOrch:
-    def __init__(self): self.n = 0; self.spawned = []; self.children = []
+    def __init__(self, caps=None): self.n = 0; self.spawned = []; self.children = []; self.caps = caps
     async def spawn(self, os):
         self.n += 1; name = f"r{self.n}"; self.spawned.append((os, name))
-        c = FakeChild(os, name); self.children.append(c); return c
+        c = FakeChild(os, name, caps=self.caps); self.children.append(c); return c
 
 
 def test_task_requires_jobs():
@@ -141,10 +151,11 @@ async def test_language_dispatch_builds_right_command():
     res = await s.run(Plan().add(t))
     assert res["t"].ok, res["t"]
     shells = [e[1] for e in o.children[0].log if e[0] == "run"]
-    assert any((x or "").startswith("python3 -c") for x in shells)          # python code
-    assert any("__step__" in (x or "") or "importlib" in (x or "") for x in shells)  # python func
-    assert any((x or "").startswith("node -e") for x in shells)             # node code
-    assert any("pip install" in (x or "") and "requests" in (x or "") for x in shells)  # pip
+    # python/node inline source now goes as a SCRIPT (not a shell -c line): platform-portable
+    assert any("print(42)" in (x or "") for x in shells)                     # python code
+    assert any("importlib" in (x or "") for x in shells)                     # python func bootstrap
+    assert any("console.log(1)" in (x or "") for x in shells)                # node code
+    assert any("pip install" in (x or "") and "requests" in (x or "") for x in shells)  # pip (argv)
 
 
 async def test_python_kind_job_level_pip():
@@ -172,6 +183,66 @@ async def test_no_install_when_no_job_needs_it():
     assert not any("pip install" in (x or "") for x in shells), shells
 
 
+async def test_probe_runs_for_every_task():
+    # a probe happens on the assigned runner BEFORE its jobs; two tasks -> two probes
+    o = FakeOrch()
+    p = (Plan()
+         .add(Task("a", jobs=(Job("x", shell="x"),)))
+         .add(Task("b", needs=("a",), jobs=(Job("y", shell="y"),))))
+    res = await Scheduler(o).run(p)
+    assert all(r.ok for r in res.values()), res
+    probes = [e for e in o.children[0].log if e[0] == "probe"]
+    assert len(probes) == 2, o.children[0].log  # per-TASK (runner reused for b), not per-runner
+
+
+async def test_missing_cap_fails_task_downstream_skipped():
+    # docker missing -> Task "build" fails up front (its job never runs), "pkg" depends on it -> skipped
+    o = FakeOrch(caps={"docker": False})
+    p = (Plan()
+         .add(Task("build", needs_caps=("docker",), jobs=(Job("up", kind="docker", action="up", dir="ci"),)))
+         .add(Task("pkg", needs=("build",), jobs=(Job("pack", shell="zip -r x.zip ."),))))
+    res = await Scheduler(o).run(p)
+    assert res["build"].error.startswith("capability not met"), res["build"]
+    assert "docker" in res["build"].error
+    # the docker job was never dispatched
+    assert all(e[0] != "compose_up" for e in o.children[0].log), o.children[0].log
+    # downstream is SKIPPED, not failed, and got no runner
+    assert res["pkg"].skipped and not res["pkg"].ok, res["pkg"]
+    assert "dependency" in res["pkg"].error
+    assert len(o.spawned) == 1, o.spawned  # pkg never allocated a runner
+
+
+async def test_implicit_caps_from_kind():
+    # a docker/nod/python job IMPLIES its capability even with no explicit needs_caps
+    o = FakeOrch(caps={"node": False})
+    t = Task("t", jobs=(Job("js", kind="node", code="console.log(1)"),))
+    res = await Scheduler(o).run(Plan().add(t))
+    assert res["t"].error.startswith("capability not met") and "node" in res["t"].error, res["t"]
+
+
+async def test_job_needs_caps_aggregated():
+    # capabilities declared on a JOB are checked too (union with Task.needs_caps)
+    o = FakeOrch(caps={"kvm": False})
+    t = Task("vm", jobs=(Job("run", shell="qemu ...", needs_caps=("kvm",)),))
+    res = await Scheduler(o).run(Plan().add(t))
+    assert res["vm"].error.startswith("capability not met") and "kvm" in res["vm"].error, res["vm"]
+    assert all(e[0] != "run" for e in o.children[0].log)
+
+
+async def test_mem_disk_caps():
+    o = FakeOrch(caps={"mem_gb": 7.0, "disk_gb": 4.0})
+    t = Task("big", needs_caps=("mem_gb>=16", "disk_gb>=20"), jobs=(Job("x", shell="x"),))
+    res = await Scheduler(o).run(Plan().add(t))
+    assert res["big"].error.startswith("capability not met"), res["big"]
+    # mem checked first, reported as missing
+    assert "mem" in res["big"].error, res["big"]
+    # a satis-fiable requirement passes
+    o2 = FakeOrch(caps={"mem_gb": 64.0, "disk_gb": 100.0})
+    res2 = await Scheduler(o2).run(Plan().add(Task("ok", needs_caps=("mem>=8", "disk>=10"),
+                                                     jobs=(Job("x", shell="x"),))))
+    assert res2["ok"].ok, res2["ok"]
+
+
 def main():
     test_task_requires_jobs()
     test_language_kinds_validate()
@@ -183,6 +254,11 @@ def main():
     asyncio.run(test_language_dispatch_builds_right_command())
     asyncio.run(test_python_kind_job_level_pip())
     asyncio.run(test_no_install_when_no_job_needs_it())
+    asyncio.run(test_probe_runs_for_every_task())
+    asyncio.run(test_missing_cap_fails_task_downstream_skipped())
+    asyncio.run(test_implicit_caps_from_kind())
+    asyncio.run(test_job_needs_caps_aggregated())
+    asyncio.run(test_mem_disk_caps())
     print("plan tests OK")
 
 
