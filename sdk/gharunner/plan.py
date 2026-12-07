@@ -172,6 +172,15 @@ class Task:
     needs_caps: tuple[str, ...] = () # capabilities this Task requires on its runner
     fails_fast: bool = True
 
+    # when: an OPTIONAL Python predicate evaluated at dispatch time (after this Task's `needs` are done).
+    # Signature: when(ctx) -> truthy/falsy, where ctx is a RunContext (ctx.output(task[,job]), ctx.result,
+    # ctx.ok, ctx.downloads, ctx.env, ctx.orch, ctx.plan). Return falsy -> this Task is SKIPPED (not run),
+    # and anything that `needs` it is skipped too. Use it for "only regenerate when the proto changed".
+    when: object | None = None
+    # repeat: run this Task N times IN PARALLEL, each on its own runner (multi-path / flakiness checks).
+    # All N must succeed for the Task to be ok. 1 = normal (default).
+    repeat: int = 1
+
     # (install moved to the JOB: only a runner that runs a job needing libs installs them)
 
     def __post_init__(self):
@@ -258,6 +267,14 @@ class TaskRun:
     downloads: list[str] = field(default_factory=list)  # local paths pulled back
     error: str = ""
     skipped: bool = False  # an upstream Task failed, so this one never ran (distinct from failed)
+    variants: list["TaskRun"] = field(default_factory=list)  # repeat>1: one TaskRun per parallel copy
+
+    def output(self, job: str = "") -> str:
+        """Combined text of one job (or of all jobs) - handy inside a downstream `when`."""
+        if job:
+            jr = self.jobs.get(job)
+            return (jr.result.text if jr and jr.result else "") or ""
+        return "\n".join((jr.result.text if jr.result else "") for jr in self.jobs.values())
 
     @property
     def failed(self) -> bool:
@@ -273,6 +290,7 @@ class TaskRun:
 class Plan:
     def __init__(self, tasks: list[Task] | None = None):
         self._tasks: dict[str, Task] = {}
+        self._presets: dict[str, list[str]] = {}
         for t in tasks or []:
             self.add(t)
 
@@ -287,6 +305,57 @@ class Plan:
     def __getitem__(self, name): return self._tasks[name]
     def __contains__(self, name): return name in self._tasks
     def names(self) -> list[str]: return list(self._tasks)
+
+    def preset(self, name: str, tasks: "str | list[str] | tuple[str, ...]") -> "Plan":
+        """Name a RUN SET: a subset of tasks to run together (e.g. "check", "compile", "ci").
+        Then `plan.run(orch, targets="compile")` runs just those (plus their dependencies)."""
+        self._presets[name] = [tasks] if isinstance(tasks, str) else list(tasks)
+        return self
+
+    @property
+    def presets(self) -> dict[str, list[str]]:
+        return dict(self._presets)
+
+    def select(self, targets="all") -> list[str]:
+        """Resolve a run target into the set of Task names to run, INCLUDING the transitive dependency
+        closure (a Task always brings the Tasks it `needs`). Accepts:
+            "all"                     -> every Task
+            "compile"                 -> a preset defined with .preset(...)
+            "build"                   -> a single Task name
+            ["check", "compile"]      -> several names / presets mixed
+        Unknown names raise ValueError."""
+        if targets is None or targets == "all" or targets == ["all"]:
+            roots = list(self._tasks)
+        else:
+            if isinstance(targets, str):
+                targets = [targets]
+            roots, seen = [], set()
+            for tgt in targets:
+                if tgt in self._presets:
+                    names = self._presets[tgt]
+                elif tgt in self._tasks:
+                    names = [tgt]
+                else:
+                    raise ValueError(f"unknown target or preset {tgt!r} "
+                                     f"(tasks: {list(self._tasks)}, presets: {list(self._presets)})")
+                for n in names:
+                    if n not in seen:
+                        seen.add(n)
+                        roots.append(n)
+        # expand to the dependency closure
+        out, stack, seen = [], list(roots), set()
+        while stack:
+            n = stack.pop()
+            if n in seen:
+                continue
+            if n not in self._tasks:
+                raise ValueError(f"target needs unknown task {n!r}")
+            seen.add(n)
+            out.append(n)
+            stack.extend(self._tasks[n].needs)
+        # keep topological order
+        order = self.toposort()
+        return [n for n in order if n in seen]
 
     def validate(self) -> None:
         for t in self._tasks.values():
@@ -455,6 +524,49 @@ class Runner:
         # prefer PowerShell 7 (pwsh, cross-platform); fall back to Windows PowerShell on Windows.
         return "pwsh" if self.caps.get("pwsh") else "powershell"
 
+
+
+# ============================ RunContext (for `when`) ============================
+
+class RunContext:
+    """Passed to a Task's `when(ctx)` predicate at dispatch time. Read-only views of what already ran, so
+    a predicate can decide dynamically, e.g.::
+
+        def only_if_proto_changed(ctx):
+            changed = ctx.output("detect", "diff")      # a prior Task's job output
+            return "proto" in changed
+
+        Task("regen", needs=("detect",), when=only_if_proto_changed, jobs=(...))
+
+    Attributes:
+        task      - the Task being decided
+        plan      - the whole Plan (inspect any Task definition)
+        results   - {task_name: TaskRun} for every task that has finished so far
+        orch      - the AsyncOrchestrator (spawn/run helpers if a predicate needs live work)
+        env       - os.environ (so CI inputs like GITHUB_EVENT_NAME are visible)
+    """
+
+    def __init__(self, task: "Task", plan: "Plan", results: dict, orch, env: dict | None = None):
+        self.task = task
+        self.plan = plan
+        self.results = results
+        self.orch = orch
+        self.env = env if env is not None else __import__("os").environ
+
+    def result(self, task: str) -> "TaskRun | None":
+        return self.results.get(task)
+
+    def ok(self, task: str) -> bool:
+        r = self.results.get(task)
+        return bool(r and r.ok)
+
+    def output(self, task: str, job: str = "") -> str:
+        r = self.results.get(task)
+        return r.output(job) if r else ""
+
+    def downloads(self, task: str) -> list[str]:
+        r = self.results.get(task)
+        return list(r.downloads) if r else []
 
 
 # ============================ Scheduler ============================
@@ -762,9 +874,15 @@ class Scheduler:
                 tr.error = (tr.error + f"; download {path}: {e}").strip("; ")
         return tr
 
-    async def run(self, plan: Plan) -> dict[str, TaskRun]:
+    async def run(self, plan: Plan, targets="all") -> dict[str, TaskRun]:
+        """Run a Plan. `targets` selects WHAT to run (and pulls in its dependencies):
+             "all"                 every Task
+             "compile"             a preset (plan.preset("compile", [...]) ) OR a single Task name
+             ["check", "compile"]  several names/presets mixed
+        Tasks not selected are not run at all (not even as dependencies of nothing)."""
         plan.validate()
-        pending = set(plan.names())
+        selected = set(plan.select(targets))
+        pending = set(selected)
         inflight: dict[str, asyncio.Task] = {}
 
         async def run_one(t: Task):
@@ -774,27 +892,67 @@ class Scheduler:
             finally:
                 self._release(r)
 
-        def upstream_failed(t: Task) -> str:
+        async def run_repeated(t: Task) -> TaskRun:
+            # repeat>1: N copies in PARALLEL, each on its own runner; aggregate into one TaskRun.
+            if t.repeat <= 1:
+                return await run_one(t)
+            tasks = [asyncio.create_task(run_one(t)) for _ in range(t.repeat)]
+            runs = list(await asyncio.gather(*tasks))
+            agg = TaskRun(task=t.name, os=t.os, jobname=", ".join(x.jobname for x in runs), variants=runs)
+            # the aggregate's jobs are the first copy's (for output()); ok reflects ALL copies.
+            agg.jobs = runs[0].jobs if runs else {}
+            agg.downloads = [d for x in runs for d in x.downloads]
+            bad = [x for x in runs if not x.ok]
+            if bad:
+                agg.error = f"{len(bad)}/{len(runs)} copies failed"
+            return agg
+
+        def upstream_block(t: Task) -> str:
+            """Why this Task must not run: a dependency failed, or a dependency was skipped."""
             for d in t.needs:
                 r = self.results.get(d)
-                if r is not None and not r.ok:
-                    return d
+                if r is None:
+                    continue
+                if r.skipped:
+                    return f"dependency {d!r} was skipped"
+                if not r.ok:
+                    return f"dependency {d!r} did not succeed"
             return ""
 
+        def when_skip(t: Task) -> tuple[bool, str]:
+            """Evaluate the Task's `when` predicate. Returns (skip?, reason)."""
+            if t.when is None:
+                return False, ""
+            ctx = RunContext(t, plan, self.results, self.o)
+            try:
+                verdict = t.when(ctx)
+            except Exception as e:  # noqa: BLE001
+                return True, f"when() raised: {e}"
+            if verdict:
+                return False, ""
+            return True, "when() returned false"
+
         while pending or inflight:
+            progressed = False
             for t in plan.ready(set(self.results)):
                 if t.name not in pending:
                     continue
                 pending.discard(t.name)
-                dep = upstream_failed(t)
-                if dep:
-                    # A dependency failed (or was skipped): do NOT allocate a runner. Fail fast.
-                    self.results[t.name] = TaskRun(
-                        task=t.name, os=t.os, jobname="", skipped=True,
-                        error=f"skipped (dependency {dep!r} did not succeed)")
+                progressed = True
+                block = upstream_block(t)
+                if block:
+                    self.results[t.name] = TaskRun(task=t.name, os=t.os, jobname="", skipped=True,
+                                                   error=f"skipped ({block})")
                     continue
-                inflight[t.name] = asyncio.create_task(run_one(t))
+                skip, why = when_skip(t)
+                if skip:
+                    self.results[t.name] = TaskRun(task=t.name, os=t.os, jobname="", skipped=True,
+                                                   error=f"skipped ({why})")
+                    continue
+                inflight[t.name] = asyncio.create_task(run_repeated(t))
             if not inflight:
+                if progressed:
+                    continue  # synchronous skips may have unblocked more tasks; re-evaluate
                 for name in pending:
                     self.results[name] = TaskRun(task=name, os=plan[name].os, jobname="",
                                                  error="unreachable: unmet task needs")
@@ -856,8 +1014,8 @@ async def _pull(child: AsyncChild, path: str) -> bytes:
     return base64.b64decode(res.text.strip())
 
 
-async def _plan_run(self: Plan, orch: AsyncOrchestrator, **sched_kw) -> dict[str, TaskRun]:
-    return await Scheduler(orch, **sched_kw).run(self)
+async def _plan_run(self: Plan, orch: AsyncOrchestrator, targets="all", **sched_kw) -> dict[str, TaskRun]:
+    return await Scheduler(orch, **sched_kw).run(self, targets=targets)
 
 
 Plan.run = _plan_run  # type: ignore[attr-defined]

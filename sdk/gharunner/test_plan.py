@@ -185,6 +185,89 @@ async def test_no_install_when_no_job_needs_it():
     assert not any("pip install" in (x or "") for x in shells), shells
 
 
+def test_select_targets_and_presets():
+    p = (Plan()
+         .add(Task("detect", jobs=(Job("d", shell="d"),)))
+         .add(Task("build", needs=("detect",), jobs=(Job("b", shell="b"),)))
+         .add(Task("test", needs=("build",), jobs=(Job("t", shell="t"),)))
+         .add(Task("lint", jobs=(Job("l", shell="l"),))))
+    p.preset("check", ["lint", "test"])
+    p.preset("compile", "build")
+    # "all" -> everything, in dependency order
+    assert p.select("all") == ["detect", "build", "test", "lint"]
+    # a single task pulls in its needs
+    assert p.select("test") == ["detect", "build", "test"]
+    # a preset expands to its tasks + their deps
+    assert p.select("compile") == ["detect", "build"]
+    assert p.select("check") == ["detect", "build", "test", "lint"]
+    # mixed
+    assert p.select(["lint", "build"]) == ["detect", "build", "lint"]
+    for bad in ("nope", ["all", "x"]):
+        try: p.select(bad); assert False, bad
+        except ValueError: pass
+
+
+async def test_run_only_selected_targets():
+    # only "lint" is requested: the build/test branch must NOT run (no runner spent on it)
+    o = FakeOrch()
+    p = (Plan()
+         .add(Task("build", needs=("detect",), jobs=(Job("b", shell="b"),)))
+         .add(Task("detect", jobs=(Job("d", shell="d"),)))
+         .add(Task("lint", jobs=(Job("l", shell="l"),))))
+    p.preset("check", ["lint"])
+    res = await Scheduler(o).run(p, targets="check")
+    assert set(res) == {"lint"}, res
+    assert res["lint"].ok
+    assert all("build" not in e[1] for e in o.children[0].log if e[0] == "run")
+
+
+async def test_when_skips_task_and_downstream():
+    # "regen" runs only if "detect" printed "changed"; a dynamic Python predicate decides.
+    def only_if_changed(ctx):
+        return "changed" in ctx.output("detect", "diff")
+
+    o = FakeOrch()
+    # make detect's output say "noop" -> regen skipped -> downstream "deploy" skipped
+    orig = FakeChild.run
+    async def run(self, **kw):
+        r = await orig(self, **kw)
+        from gharunner import JobResult
+        return JobResult(exit=0, output=["noop"], results=["ok"])
+    FakeChild.run = run
+    try:
+        p = (Plan()
+             .add(Task("detect", jobs=(Job("diff", shell="git diff"),)))
+             .add(Task("regen", needs=("detect",), when=only_if_changed, jobs=(Job("g", shell="buf generate"),)))
+             .add(Task("deploy", needs=("regen",), jobs=(Job("d", shell="deploy"),))))
+        res = await Scheduler(o).run(p)
+    finally:
+        FakeChild.run = orig
+    assert res["detect"].ok
+    assert res["regen"].skipped and "when" in res["regen"].error, res["regen"]
+    assert res["deploy"].skipped, res["deploy"]
+    # regen's job never dispatched
+    assert all("buf generate" not in (e[1] or "") for e in o.children[0].log if e[0] == "run")
+
+
+async def test_when_true_runs():
+    o = FakeOrch()
+    p = (Plan()
+         .add(Task("a", jobs=(Job("x", shell="x"),)))
+         .add(Task("b", needs=("a",), when=lambda ctx: True, jobs=(Job("y", shell="y"),))))
+    res = await Scheduler(o).run(p)
+    assert res["a"].ok and res["b"].ok and not res["b"].skipped
+
+
+async def test_repeat_runs_task_n_times_in_parallel():
+    o = FakeOrch()
+    t = Task("flaky", os="ubuntu-latest", repeat=3, jobs=(Job("x", shell="x"),))
+    res = await Scheduler(o).run(Plan().add(t))
+    tr = res["flaky"]
+    assert tr.ok and len(tr.variants) == 3, tr
+    # three separate runners were used (spawned 3 times)
+    assert len(o.spawned) == 3, o.spawned
+
+
 async def test_bash_and_powershell_are_script_jobs():
     # bash/powershell `code=` is sent as a whole SCRIPT (script+lang), never a shell string: tricky
     # characters must survive verbatim, unchanged.
@@ -276,6 +359,11 @@ def main():
     asyncio.run(test_language_dispatch_builds_right_command())
     asyncio.run(test_python_kind_job_level_pip())
     asyncio.run(test_no_install_when_no_job_needs_it())
+    test_select_targets_and_presets()
+    asyncio.run(test_run_only_selected_targets())
+    asyncio.run(test_when_skips_task_and_downstream())
+    asyncio.run(test_when_true_runs())
+    asyncio.run(test_repeat_runs_task_n_times_in_parallel())
     asyncio.run(test_bash_and_powershell_are_script_jobs())
     asyncio.run(test_probe_runs_for_every_task())
     asyncio.run(test_missing_cap_fails_task_downstream_skipped())
