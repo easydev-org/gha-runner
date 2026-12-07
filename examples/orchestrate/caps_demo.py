@@ -33,6 +33,11 @@ async def main() -> int:
         .add(Task("after", needs=("needs-docker",), jobs=(
             Job("go", shell="echo should-not-run"),
         )))
+        # This Task REQUIRES docker on UBUNTU (docker present) -> passes, then uses it.
+        .add(Task("docker-ok", os="ubuntu-latest", needs_caps=("docker", "mem_gb>=4"), jobs=(
+            Job("pull", kind="docker", action="pull", image="alpine:3.20"),
+            Job("kvm?", shell="echo docker-present"),
+        )))
         # A Task that demands more RAM than any runner has -> fails fast.
         .add(Task("oom", os="ubuntu-latest", needs_caps=("mem_gb>=999",), jobs=(
             Job("x", shell="echo x"),
@@ -58,8 +63,8 @@ async def main() -> int:
                     print(f"        {ln.strip()}")
 
     # Expected: ok=ok; needs-docker fails (macOS); after SKIPPED; oom fails.
-    expect = (results["ok"].ok and results["needs-docker"].failed and results["after"].skipped
-              and results["oom"].failed)
+    expect = (results["ok"].ok and results["docker-ok"].ok and results["needs-docker"].failed
+              and results["after"].skipped and results["oom"].failed)
     return 0 if expect else 1
 
 
