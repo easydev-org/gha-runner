@@ -108,11 +108,23 @@ jobs:
         working-directory: .gha/ghactrl
         run: CGO_ENABLED=0 go build -o /tmp/orchd ./cmd/orchd
 
+      # 3.5) the orchestrator dispatches console-child.yml in the RUNNER FACTORY repo (a DIFFERENT repo),
+      # which the caller's GITHUB_TOKEN cannot do. Mint a short-lived App token scoped to gha-runner.
+      - name: mint runner-dispatch token (cross-repo dispatch into gha-runner)
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.RUNNERS_APP_ID }}
+          private-key: ${{ secrets.RUNNERS_APP_PRIVATE_KEY }}
+          owner: easydev-org
+          repositories: gha-runner
+
       # 4) run the caller folder as an orchestration: orchd owns relay+tunnel+dispatch; the script
       #    (entry, with `path` on PYTHONPATH so it can import sibling modules) drives it via GHA_CONTROL.
       - name: run the python orchestrator
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISPATCH_TOKEN: ${{ steps.app.outputs.token }}
           SCRIPT_DIR: ${{ inputs.path }}
           ENTRY: ${{ inputs.entry }}
           GHA_TARGETS: ${{ inputs.targets }}
@@ -128,7 +140,7 @@ jobs:
 
           extra=( -relay "$RELAY" -repo "$FACTORY_REPO" -workflow console-child.yml -ref main )
           [ -n "${OPKEY:-}" ] && extra+=( -opkey "$OPKEY" )
-          /tmp/orchd -token "$GITHUB_TOKEN" -cloudflared /tmp/cloudflared -control 127.0.0.1:0 "${extra[@]}" \
+          /tmp/orchd -token "$DISPATCH_TOKEN" -cloudflared /tmp/cloudflared -control 127.0.0.1:0 "${extra[@]}" \
             > /tmp/orchd.out 2>&1 &
           ORCHD_PID=$!
           for i in $(seq 1 60); do grep -q '^GHA_CONTROL=' /tmp/orchd.out && break; sleep 2; done
