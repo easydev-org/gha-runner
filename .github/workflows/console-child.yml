@@ -58,7 +58,7 @@ jobs:
           # the SDK on EVERY child job's PYTHONPATH (see the checkout above)
           PYTHONPATH: ${{ github.workspace }}/.sdk/sdk
         with:
-          release: v0.3.0
+          release: v0.4.0
           label: ${{ inputs.os }}
           max-runtime: ${{ inputs.max-runtime }}
           max-seconds: "660"
