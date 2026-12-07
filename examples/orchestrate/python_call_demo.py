@@ -26,19 +26,20 @@ async def main() -> int:
         Plan()
         .add(Task("linux", os="ubuntu-latest",
                   upload={"ci/lib.py": LIB},
-                  pip=("requests",),                 # a real dependency, installed once on the runner
                   download=("out/r.txt",),
                   jobs=(
-            # call lib.report(label=..., extra=...) - no script, just the function
+            # call lib.report(...) - pip is on the JOB, so only the runner that runs this job installs
             Job("report", kind="python", file="ci/lib.py", func="report",
-                kwargs={"label": "linux", "extra": "via-sdk"}),
+                kwargs={"label": "linux", "extra": "via-sdk"},
+                pip=("requests",), setup="echo deps-ready"),
             Job("write", kind="shell",
                 shell='mkdir -p out && echo hi > out/r.txt && echo RESULT: wrote', needs=("report",)),
         )))
         .add(Task("mac", os="macos-latest",
                   upload={"ci/lib.py": LIB},
                   jobs=(
-            Job("report", kind="python", file="ci/lib.py", func="report", kwargs={"label": "mac"}),
+            Job("report", kind="python", file="ci/lib.py", func="report", kwargs={"label": "mac"},
+                pip=("requests",)),
         )))
     )
     print("levels:", plan.levels())

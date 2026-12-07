@@ -80,6 +80,12 @@ class Job:
     call: str = ""                  # alternative: "pkg.mod:func" (import an installed module)
     kwargs: dict = field(default_factory=dict)   # keyword args passed to the function (JSON-safe)
 
+    # install (Job-level): run ON the runner before THIS job, once per runner+signature. Use it to get
+    # the libraries a python/most jobs need. NOT applied to runners that never run this job.
+    pip: tuple[str, ...] = ()
+    requirements: str = ""   # a requirements.txt inside the Task upload (relative path)
+    setup: str = ""          # any one-time shell line (e.g. "pip install -e ci/lib", apt-get ...)
+
     # ordering / retry
     needs: tuple[str, ...] = ()
     timeout: int = 900
@@ -144,11 +150,7 @@ class Task:
     needs: tuple[str, ...] = ()      # other TASKS in the Plan
     fails_fast: bool = True
 
-    # ONE-TIME setup on every runner BEFORE its jobs (so a python Job's libraries are installed).
-    # Run once per runner and remembered, so a reused runner is not reinstalled.
-    pip: tuple[str, ...] = ()          # packages: python3 -m pip install --user <pkgs>
-    requirements: str = ""             # a requirements.txt inside `upload` (relative path)
-    setup: str = ""                    # any shell line run once (e.g. "pip install -e ." or apt)
+    # (install moved to the JOB: only a runner that runs a job needing libs installs them)
 
     def __post_init__(self):
         if not self.jobs:
@@ -452,8 +454,32 @@ class Scheduler:
             return await c.pull_release(j.repo, j.tag, j.asset, j.dst, timeout=j.timeout)
         raise ValueError(f"unhandled job kind {j.kind!r}")
 
-    async def _run_job(self, r: Runner, j: Job) -> JobRun:
+    async def _install(self, r: Runner, j: Job, upload_dest: str) -> str:
+        """Install this JOB's declared libs on this runner, once per (runner, signature). Returns "" or an
+        error string. Called only by the job that needs it, so runners that never run it never install."""
+        sig = frozenset((j.pip, (j.requirements,), (j.setup,)))
+        if not sig or sig in r.prepared:
+            return ""
+        lines = []
+        if j.pip:
+            lines.append("python3 -m pip install --user --quiet " + " ".join(shlex.quote(x) for x in j.pip))
+        if j.requirements:
+            req = (upload_dest + "/" if upload_dest else "") + j.requirements
+            lines.append(f"python3 -m pip install --user --quiet -r {shlex.quote(req)}")
+        if j.setup:
+            lines.append(j.setup)
+        prep = await r.child.run(shell="set -e\n" + "\n".join(lines), timeout=1800)
+        if not prep.ok:
+            return f"install failed (exit {prep.exit}): {prep.text[-500:]}"
+        r.prepared = r.prepared | {sig}
+        return ""
+
+    async def _run_job(self, r: Runner, j: Job, upload_dest: str = "") -> JobRun:
         jr = JobRun(job=j.name, jobname=r.child.jobname, kind=j.kind)
+        err = await self._install(r, j, upload_dest)
+        if err:
+            jr.error = err
+            return jr
         for attempt in range(1, j.retries + 2):
             jr.attempts = attempt
             try:
@@ -478,24 +504,6 @@ class Scheduler:
                 tr.error = f"upload: {e}"
                 return tr
 
-        # ONE-TIME dependency install on this runner, before any job runs. Remembered on the runner so
-        # a reused runner is not reinstalled for the next Task.
-        sig = frozenset((t.pip, (t.requirements,), (t.setup,)))
-        if sig and sig not in r.prepared:
-            setup_lines = []
-            if t.pip:
-                setup_lines.append("python3 -m pip install --user --quiet " + " ".join(shlex.quote(x) for x in t.pip))
-            if t.requirements:
-                req = (t.upload_dest + "/" if t.upload_dest else "") + t.requirements
-                setup_lines.append(f"python3 -m pip install --user --quiet -r {shlex.quote(req)}")
-            if t.setup:
-                setup_lines.append(t.setup)
-            prep = await r.child.run(shell="set -e\n" + "\n".join(setup_lines), timeout=1800)
-            if not prep.ok:
-                tr.error = f"setup failed (exit {prep.exit}): {prep.text[-500:]}"
-                return tr
-            r.prepared = r.prepared | {sig}
-
         jobs = {j.name: j for j in t.jobs}
         pending, inflight, failed = set(jobs), {}, set()
 
@@ -511,7 +519,7 @@ class Scheduler:
             for j in ready_jobs():
                 if j.name in pending:
                     pending.discard(j.name)
-                    inflight[j.name] = asyncio.create_task(self._run_job(r, j))
+                    inflight[j.name] = asyncio.create_task(self._run_job(r, j, t.upload_dest))
             if not inflight:
                 for n in pending:
                     tr.jobs[n] = JobRun(job=n, jobname=r.child.jobname, error="unreachable: unmet needs")

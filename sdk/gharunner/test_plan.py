@@ -114,18 +114,29 @@ async def test_task_dag_reuse():
     assert len(o.spawned) == 1, o.spawned
 
 
-async def test_python_kind_and_setup():
+async def test_python_kind_job_level_pip():
     o = FakeOrch()
+    # pip is now on the JOB: only the runner that runs this python job installs it
     t = Task("t", upload={"ci/m.py": "def go(x):\n return x"},
-             pip=("aiohttp",), setup="echo prepped",
-             jobs=(Job("call", kind="python", file="ci/m.py", func="go", kwargs={"x": 1}),))
+             jobs=(Job("call", kind="python", file="ci/m.py", func="go", kwargs={"x": 1},
+                       pip=("aiohttp",), setup="echo prepped"),))
     s = Scheduler(o)
     res = await s.run(Plan().add(t))
     assert res["t"].ok, res["t"]
     shells = [e[1] for e in o.children[0].log if e[0] == "run"]
-    # setup ran (pip), and the python bootstrap ran
     assert any("pip install" in (x or "") and "aiohttp" in (x or "") for x in shells), shells
-    assert any("__step__" in (x or "") or "importlib" in (x or "") for x in shells), shells
+    assert any("importlib" in (x or "") for x in shells), shells
+
+
+async def test_no_install_when_no_job_needs_it():
+    o = FakeOrch()
+    # a task with only plain shell jobs and NO pip anywhere -> no pip install runs at all
+    t = Task("t", os="ubuntu-latest", jobs=(Job("a", shell="echo a"),))
+    s = Scheduler(o)
+    res = await s.run(Plan().add(t))
+    assert res["t"].ok
+    shells = [e[1] for e in o.children[0].log if e[0] == "run"]
+    assert not any("pip install" in (x or "") for x in shells), shells
 
 
 def main():
@@ -135,7 +146,8 @@ def main():
     asyncio.run(test_dispatch_docker_and_file())
     asyncio.run(test_task_upload_and_download())
     asyncio.run(test_task_dag_reuse())
-    asyncio.run(test_python_kind_and_setup())
+    asyncio.run(test_python_kind_job_level_pip())
+    asyncio.run(test_no_install_when_no_job_needs_it())
     print("plan tests OK")
 
 
