@@ -17,8 +17,8 @@ name: reusable-orchestrate
 # we check THAT out (not gha-runner). Everything after that (multi-OS child runners, relay, dispatch)
 # happens inside the runners repo.
 #
-# Secrets (pass with `secrets: inherit` or explicitly):
-#   RUNNERS_APP_ID / RUNNERS_APP_PRIVATE_KEY  a GitHub App that may dispatch in runners_repo
+# Requires (org/repo level): vars.RUNNERS_APP_ID and secrets.RUNNERS_APP_PRIVATE_KEY for a GitHub App
+# that may dispatch in runners_repo. Pass secrets with `secrets: inherit`.
 
 on:
   workflow_call:
@@ -43,8 +43,6 @@ on:
         type: string
         default: easydev-org/gha-runner
     secrets:
-      RUNNERS_APP_ID:
-        required: true
       RUNNERS_APP_PRIVATE_KEY:
         required: true
 
@@ -62,6 +60,15 @@ jobs:
       - name: checkout caller repo
         uses: actions/checkout@v4
 
+      - name: resolve runners repo owner/name
+        id: repo
+        env:
+          RUNNERS_REPO: ${{ inputs.runners_repo }}
+        run: |
+          set -euo pipefail
+          echo "owner=${RUNNERS_REPO%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${RUNNERS_REPO##*/}" >> "$GITHUB_OUTPUT"
+
       - name: verify the python script exists
         env:
           SCRIPT_FILE: ${{ inputs.script }}
@@ -76,10 +83,10 @@ jobs:
         id: app
         uses: actions/create-github-app-token@v1
         with:
-          app-id: ${{ secrets.RUNNERS_APP_ID }}
+          app-id: ${{ vars.RUNNERS_APP_ID }}
           private-key: ${{ secrets.RUNNERS_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ inputs.runners_repo }}
+          owner: ${{ steps.repo.outputs.owner }}
+          repositories: ${{ steps.repo.outputs.name }}
 
       # 3) dispatch the runners repo with the script (base64) + targets, then wait and mirror the result.
       - name: dispatch to the runners repo and wait

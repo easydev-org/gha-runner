@@ -1,0 +1,14 @@
+name: reuse-selftest
+
+# TEMPORARY self-test: this repo calls its OWN reusable workflow exactly as a business repo would.
+# Proves: checkout-caller + mint-token + dispatch + wait all work with only `secrets: inherit`.
+on:
+  workflow_dispatch:
+
+jobs:
+  call:
+    uses: ./.github/workflows/reusable-orchestrate.yml
+    with:
+      script: examples/orchestrate/shell_bash_demo.py
+      targets: ubuntu-latest,macos-latest,windows-latest
+    secrets: inherit
