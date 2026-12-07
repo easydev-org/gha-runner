@@ -1,113 +1,148 @@
 name: orchestrate
 
-# The Python way: this job starts the orchd daemon (relay + quick tunnel + control API) and then runs a
-# Python orchestration script that spawns runners on many OSes, drives them, and collects results - WITH
-# NO MATRIX. The Python script is the whole orchestration.
+# ============================ THE reusable workflow (plan mode) ============================
+#
+# A business repo calls THIS once and writes ONLY Python. It points `path` at a FOLDER in its repo; we
+# pip-install the gharunner SDK, put that folder on PYTHONPATH, and run its entry script. The script uses
+# the declarative Plan/Task/Job API to decide WHICH runners to spawn on WHICH OS - the workflow itself
+# names no runner. Nothing else in YAML: no actions/checkout, no App-token step, no targets list.
+#
+#   jobs:
+#     ci:
+#       uses: easydev-org/gha-runner/.github/workflows/orchestrate.yml@main
+#       with:
+#         path: .              # the folder holding ci.py (+ any module/data files it imports)
+#         # entry: ci.py       # optional: entry script inside `path` (default ci.py)
+#         # targets: all       # optional: which Tasks/Presets to run (all | name | a,b). Forwarded as
+#         #                    #   GHA_TARGETS, so the SAME dispatch can run a subset / one task / a group.
+#       secrets: inherit
+#
+# The OSes and runners are defined in Python (Task(os="...")). `targets` does NOT pick runners - it
+# picks which Tasks of the Plan to run on a given dispatch.
 
 on:
   workflow_dispatch:
     inputs:
-      script:
-        description: python orchestration script (default examples/orchestrate/build_all.py)
+      path: { description: folder (default .), required: false, type: string, default: '.' }
+      entry: { description: entry script, required: false, type: string, default: 'ci.py' }
+      targets: { description: "all | name | a,b", required: false, type: string, default: all }
+      relay: { description: relay wss url ('' = quick mode), required: false, type: string, default: '' }
+  workflow_call:
+    inputs:
+      path:
+        description: folder in the caller's repo containing the orchestration script (+ imported modules/data)
         required: false
         type: string
-        default: examples/orchestrate/build_all.py
-      relay:
-        description: >-
-          Where the relay lives. Leave empty for quick mode (self-contained cloudflared tunnel).
-          Or give an existing relay URL like wss://relay.example.com/ws to use that shared server.
+        default: .
+      entry:
+        description: entry script inside `path` (default ci.py)
         required: false
         type: string
-        default: ''
+        default: ci.py
       targets:
-        description: >-
-          What to run: "all" (default), a preset name, a single Task name, or comma-separated names.
-          The orchestrator reads it as gharunner.targets (env GHA_TARGETS).
+        description: which Tasks/Presets to run - "all" (default), a name, or comma-separated names (GHA_TARGETS)
         required: false
         type: string
         default: all
+      relay:
+        description: >-
+          Leave empty for quick mode (self-contained cloudflared tunnel), or a wss:// relay URL to use a
+          shared server.
+        required: false
+        type: string
+        default: ''
+    secrets:
+      RUNNERS_APP_PRIVATE_KEY:
+        required: false
+      GHACTRL_OPERATOR_KEY:
+        required: false
 
 permissions:
-  actions: write      # orchd dispatches child runs in THIS repo (same repo: GITHUB_TOKEN is enough)
+  actions: write      # orchd dispatches child runs in the runners repo below
   contents: read
-  packages: write     # the orchestrator pushes/pulls the big build inputs & outputs on ghcr
+  packages: write     # push/pull big artifacts on ghcr
 
 jobs:
   orchestrate:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      # 1) checkout the CALLER's repo (github.* here is the caller). The business repo writes only Python.
+      - name: checkout caller repo
+        uses: actions/checkout@v4
 
-      - name: checkout ghactrl (orchd source + child build source)
+      # 2) checkout the runner factory (gha-runner) + ghactrl (orchd source) into subdirs. We do NOT
+      #    pollute the caller's tree; they live under .gha/ so PYTHONPATH can point at the caller folder.
+      - name: checkout gha-runner (runner factory)
+        uses: actions/checkout@v4
+        with:
+          repository: easydev-org/gha-runner
+          path: .gha/factory
+
+      - name: checkout ghactrl (orchd source)
         uses: actions/checkout@v4
         with:
           repository: easydev-org/ghactrl
-          path: ghactrl
+          path: .gha/ghactrl
+
+      # 3) install the gharunner SDK so the caller's script can `import gharunner`.
+      - name: install gharunner SDK
+        run: |
+          set -euo pipefail
+          if [ -d "$GITHUB_WORKSPACE/sdk/gharunner" ]; then SDK="$GITHUB_WORKSPACE/sdk"
+          else SDK="$GITHUB_WORKSPACE/.gha/factory/sdk"; fi
+          pip install --quiet "$SDK"
+          echo "installed gharunner from $SDK"
 
       - uses: actions/setup-go@v5
         with: { go-version: 'stable' }
 
       - name: install cloudflared
         run: |
+          set -euo pipefail
           curl -fsSL -o /tmp/cloudflared \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x /tmp/cloudflared
 
       - name: build orchd
-        working-directory: ghactrl
+        working-directory: .gha/ghactrl
         run: CGO_ENABLED=0 go build -o /tmp/orchd ./cmd/orchd
 
-      - name: run orchd + the python orchestrator
+      # 4) run the caller's folder as an orchestration: orchd owns relay+tunnel+dispatch; the script
+      #    (entry, with `path` on PYTHONPATH so it can import sibling modules) drives it via GHA_CONTROL.
+      - name: run the python orchestrator
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SCRIPT: ${{ inputs.script }}
+          SCRIPT_DIR: ${{ inputs.path }}
+          ENTRY: ${{ inputs.entry }}
           GHA_TARGETS: ${{ inputs.targets }}
-          PYTHONPATH: ${{ github.workspace }}/sdk
           RELAY: ${{ inputs.relay }}
-          # The shared relay's operator key comes from a SECRET - never a plaintext input, never in the
-          # repo. It is only used when `relay` is a URL (external mode); quick mode needs no key.
           OPKEY: ${{ secrets.GHACTRL_OPERATOR_KEY }}
+          FACTORY_REPO: easydev-org/gha-runner
         run: |
           set -euo pipefail
-          # start the daemon; it prints GHA_CONTROL=<url> and keeps running
-          # quick mode: random cloudflared tunnel (no account). relay mode: fixed -public address
-          # fronted by your own proxy/tunnel; the embedded relay binds -relay <addr>.
-          # one switch: RELAY empty => quick tunnel; RELAY=wss://... => use that shared relay.
-          extra=( -relay "$RELAY" )
+          SRC="$GITHUB_WORKSPACE/$SCRIPT_DIR"
+          ENTRY_PATH="$SRC/$ENTRY"
+          if [ ! -s "$ENTRY_PATH" ]; then echo "::error::entry '$ENTRY_PATH' not found"; exit 2; fi
+          export PYTHONPATH="$SRC:$GITHUB_WORKSPACE/.gha/factory/sdk"
+
+          extra=( -relay "$RELAY" -repo "$FACTORY_REPO" -workflow console-child.yml -ref main )
           [ -n "${OPKEY:-}" ] && extra+=( -opkey "$OPKEY" )
-          /tmp/orchd -repo "$GITHUB_REPOSITORY" -workflow console-child.yml -ref "$GITHUB_REF_NAME" \
-            -token "$GITHUB_TOKEN" -cloudflared /tmp/cloudflared -control 127.0.0.1:0 "${extra[@]}" \
+          /tmp/orchd -token "$GITHUB_TOKEN" -cloudflared /tmp/cloudflared -control 127.0.0.1:0 "${extra[@]}" \
             > /tmp/orchd.out 2>&1 &
           ORCHD_PID=$!
-          # wait for the control URL
-          for i in $(seq 1 60); do
-            if grep -q '^GHA_CONTROL=' /tmp/orchd.out; then break; fi
-            sleep 2
-          done
+          for i in $(seq 1 60); do grep -q '^GHA_CONTROL=' /tmp/orchd.out && break; sleep 2; done
           export GHA_CONTROL="$(grep '^GHA_CONTROL=' /tmp/orchd.out | head -1 | cut -d= -f2-)"
           echo "control API: $GHA_CONTROL"
           if [ -z "$GHA_CONTROL" ]; then echo "::error::orchd did not come up"; cat /tmp/orchd.out; exit 1; fi
 
-          # SAFETY NET: if this job is cancelled (SIGTERM) or interrupted, cancel EVERY child runner so
-          # none is left running. Without this, cancelling the orchestrator leaves children up until
-          # their max-runtime, because in external mode the relay (a different host) never notices.
-          cleanup() {
-            echo "orchestrator interrupted: cancelling all children"
-            curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null 2>&1 || true
-            kill $ORCHD_PID 2>/dev/null || true
-            exit 143
-          }
+          cleanup() { curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null 2>&1 || true; kill $ORCHD_PID 2>/dev/null || true; exit 143; }
           trap cleanup TERM INT
 
           set +e
-          python3 "$SCRIPT"
+          python3 "$ENTRY_PATH"
           rc=$?
-          # On failure, sweep up children the script did not finish. On success the script already
-          # finished each child (agent exits 0 -> job SUCCESS); cancelling now would race that.
-          if [ "$rc" -ne 0 ]; then
-            curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null 2>&1 || true
-          fi
+          if [ "$rc" -ne 0 ]; then curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null 2>&1 || true; fi
           kill $ORCHD_PID 2>/dev/null || true
           echo "=== orchd log ==="; tail -40 /tmp/orchd.out
           exit $rc
