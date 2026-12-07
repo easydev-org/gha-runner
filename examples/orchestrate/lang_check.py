@@ -16,8 +16,9 @@ async def main() -> int:
     for jn, jr in tr.jobs.items():
         print(f"== {jn} ok={jr.ok} exit={jr.result.exit if jr.result else '?'}")
         print("OUTPUT:", [ln for ln in (jr.result.output if jr.result else [])])
-    ok = (tr.ok and all(any("PYVER" in ln for ln in results["t"].jobs["py"].result.output)
-                        and any("NODEVER" in ln for ln in results["t"].jobs["js"].result.output)))
+    py_out = results["t"].jobs["py"].result.output if results["t"].jobs["py"].result else []
+    js_out = results["t"].jobs["js"].result.output if results["t"].jobs["js"].result else []
+    ok = tr.ok and any("PYVER" in ln for ln in py_out) and any("NODEVER" in ln for ln in js_out)
     return 0 if ok else 1
 
 
