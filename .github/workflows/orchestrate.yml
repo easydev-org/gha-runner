@@ -65,7 +65,7 @@ permissions:
 jobs:
   orchestrate:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       # 1) checkout the CALLER's repo (github.* here is the caller). The business repo writes only Python.
       - name: checkout caller repo
