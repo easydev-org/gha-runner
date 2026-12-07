@@ -114,7 +114,7 @@ async def test_task_upload_and_download():
     # fake the read-back (base64 of "result")
     orig = FakeChild.run
     async def run(self, **kw):
-        if kw.get("shell", "").startswith("base64 -w0"):
+        if (kw.get("shell", "") or kw.get("script", "")).startswith("base64 -w0"):
             self.log.append(("run", "base64"))
             return JobResult(exit=0, output=["cmVzdWx0"])
         return await orig(self, **kw)

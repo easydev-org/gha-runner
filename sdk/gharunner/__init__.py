@@ -291,14 +291,14 @@ class Orchestrator:
     def docker_compose_up(self, child: Child, dir: str, *, build: bool = True,
                           detach: bool = True, timeout: int = 900) -> JobResult:
         up = "docker compose up" + (" -d" if detach else "") + (" --build" if build else "")
-        return self.run(child, shell=f"cd {shlex.quote(dir)} && {up}", timeout=timeout)
+        return self.run(child, script=f"set -e\ncd {shlex.quote(dir)} && {up}", lang="bash", timeout=timeout)
 
     def docker_compose_down(self, child: Child, dir: str, timeout: int = 300) -> JobResult:
-        return self.run(child, shell=f"cd {shlex.quote(dir)} && docker compose down -v", timeout=timeout)
+        return self.run(child, script=f"set -e\ncd {shlex.quote(dir)} && docker compose down -v", lang="bash", timeout=timeout)
 
     def pull_image(self, child: Child, image: str, timeout: int = 1200) -> JobResult:
         """Pull an image from any registry (ghcr.io, docker.io, ...)."""
-        return self.run(child, shell=f"docker pull {shlex.quote(image)}", timeout=timeout)
+        return self.run(child, script=f"docker pull {shlex.quote(image)}", lang="bash", timeout=timeout)
 
     def download(self, child: Child, url: str, dest: str, timeout: int = 1200) -> JobResult:
         """Download a URL (a GitHub release asset, a tarball, ...) to dest on the child.
@@ -306,10 +306,10 @@ class Orchestrator:
         Authentication for private releases comes from the child's GITHUB_TOKEN if the URL is on
         github.com; a plain public URL needs nothing.
         """
-        cmd = (f'mkdir -p "$(dirname {shlex.quote(dest)})" && '
+        cmd = (f'set -e\nmkdir -p "$(dirname {shlex.quote(dest)})" && '
                f'curl -fsSL --retry 3 {shlex.quote(url)} -o {shlex.quote(dest)}'
                f' && echo "artifact: $(cd "$(dirname {shlex.quote(dest)})" && pwd)/$(basename {shlex.quote(dest)})"')
-        return self.run(child, shell=cmd, timeout=timeout)
+        return self.run(child, script=cmd, lang="bash", timeout=timeout)
 
     # ---- large files: ghcr / OCI (pure-python, no oras) and GitHub releases ----
     #
@@ -326,7 +326,7 @@ class Orchestrator:
         """
         cmd = (f'python3 -m gharunner.oci push {shlex.quote(ref)} {shlex.quote(local_path)} '
                f'--user {shlex.quote(user)} --password "$GH_TOKEN"')
-        return self.run(child, shell=cmd, timeout=timeout, env={"GH_TOKEN": token})
+        return self.run(child, script=cmd, lang="bash", timeout=timeout, env={"GH_TOKEN": token})
 
     def pull_oci(self, child: Child, ref: str, dest: str, *, token: str,
                  expect_sha256: str = "", user: str = "x-access-token", timeout: int = 3600) -> JobResult:
@@ -334,7 +334,7 @@ class Orchestrator:
         cmd = (f'python3 -m gharunner.oci pull {shlex.quote(ref)} {shlex.quote(dest)} '
                f'--user {shlex.quote(user)} --password "$GH_TOKEN"'
                + (f' --expect-sha256 {shlex.quote(expect_sha256)}' if expect_sha256 else ""))
-        return self.run(child, shell=cmd, timeout=timeout, env={"GH_TOKEN": token})
+        return self.run(child, script=cmd, lang="bash", timeout=timeout, env={"GH_TOKEN": token})
 
     # ---- GitHub releases (medium files) ----
 
@@ -348,12 +348,12 @@ class Orchestrator:
         r = repo or "$GITHUB_REPOSITORY"
         name = os.path.basename(local_path)
         cmd = (
-            f'(gh release view {shlex.quote(tag)} -R {r} >/dev/null 2>&1 || '
+            f'set -e\n(gh release view {shlex.quote(tag)} -R {r} >/dev/null 2>&1 || '
             f'gh release create {shlex.quote(tag)} -R {r} --notes "gharunner artifact") && '
             f'gh release upload {shlex.quote(tag)} {shlex.quote(local_path)} -R {r} --clobber'
             f' && echo "uploaded: https://github.com/{r}/releases/download/{tag}/{name}"'
         )
-        return self.run(child, shell=cmd, timeout=timeout)
+        return self.run(child, script=cmd, lang="bash", timeout=timeout)
 
     def pull_release(self, child: Child, repo: str, tag: str, name: str, dest: str,
                      timeout: int = 1800) -> JobResult:

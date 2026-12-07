@@ -3,8 +3,9 @@
 Three objects, no ambiguity:
 
   Job    - the ONLY executable unit == one agent job (independent process/output). `kind` selects WHAT:
-             "shell"   shell=<line>
+             "shell"   shell=<line>  (ALWAYS run as a BASH script on every OS, incl. Windows)
              "script"  script=<src>, lang=...
+             "python" / "node" / "bash" / "powershell" / "cmd"  (whole scripts, no escaping)
              "docker"  action="up"|"down"|"pull"|"run"   (all docker goes through here)
              "file"    action="get"|"put"                (small or large, auto-chosen)
              "release" action="upload"|"download"        (GitHub release assets)
@@ -465,8 +466,9 @@ def _caps_error(caps: dict, needs: tuple[str, ...] | list[str]) -> str:
 
 
 # A Job kind IMPLIES the capability it needs, so users get fail-fast protection without declaring it.
-_IMPLICIT_CAPS = {"python": "python", "pip": "python", "node": "node", "docker": "docker",
-                  "bash": "bash", "powershell": "powershell", "pwsh": "powershell", "cmd": "cmd"}
+_IMPLICIT_CAPS = {"shell": "bash", "python": "python", "pip": "python", "node": "node",
+                  "docker": "docker", "bash": "bash", "powershell": "powershell",
+                  "pwsh": "powershell", "cmd": "cmd"}
 
 
 def _task_caps(t: "Task") -> tuple[str, ...]:
@@ -643,7 +645,11 @@ class Scheduler:
     async def _dispatch(self, r: Runner, j: Job) -> JobResult:
         c = r.child
         if j.kind == "shell":
-            return await c.run(shell=j.shell, cwd=j.cwd, env=j.env, timeout=j.timeout)
+            # `shell=` is ALWAYS run as a BASH script on every OS (Windows uses Git Bash), never the
+            # OS default shell - so $VAR, [[ ]], $(...), pipes and quoting mean the same everywhere and
+            # there is no cmd.exe %VAR%/^ divergence. Implicit capability 'bash' fails fast if absent.
+            return await c.run(script=j.shell, lang=r.bash_lang, args=list(j.args),
+                               cwd=j.cwd, env=j.env, timeout=j.timeout)
         if j.kind == "script":
             return await c.run(script=j.script, lang=j.lang, args=list(j.args), cwd=j.cwd,
                                env=j.env, timeout=j.timeout)
@@ -786,7 +792,8 @@ class Scheduler:
                 err = f"install failed (exit {res.exit if res else '?'}): {(res.text[-500:] if res else '')}"
                 return err
         if j.setup:
-            prep = await r.child.run(shell=j.setup, timeout=1800)
+            # setup is a bash script line (consistent with kind=shell) - runs the same on every OS.
+            prep = await r.child.run(script=j.setup, lang=r.bash_lang, timeout=1800)
             if not prep.ok:
                 return f"setup failed (exit {prep.exit}): {prep.text[-500:]}"
         r.prepared = r.prepared | {sig}
@@ -1020,8 +1027,9 @@ def _looks_like_oci(s: str) -> bool:
 
 
 async def _pull(child: AsyncChild, path: str) -> bytes:
-    """Read a SMALL file from the runner over the agent (base64 through one shell job)."""
-    res = await child.run(shell=f'base64 -w0 {shlex.quote(path)}', timeout=120)
+    """Read a SMALL file from the runner over the agent (base64 through one BASH job, so it works the
+    same on Windows/Git Bash as on linux/mac)."""
+    res = await child.run(script=f'base64 -w0 {shlex.quote(path)}', lang="bash", timeout=120)
     if not res.ok:
         raise RuntimeError(f"read {path}: exit {res.exit}")
     return base64.b64decode(res.text.strip())
