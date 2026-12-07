@@ -7,7 +7,8 @@ from gharunner.plan import Plan, Task, Job, Scheduler
 # Default capabilities a fake runner reports (all present, plenty of RAM/disk).
 DEFAULT_CAPS = {"os": "linux", "arch": "amd64", "python": True, "python_cmd": "python3",
                 "python_lang": "python3", "node": True, "node_cmd": "node", "docker": True,
-                "kvm": True, "mem_gb": 16.0, "disk_gb": 50.0}
+                "kvm": True, "mem_gb": 16.0, "disk_gb": 50.0,
+                "scratch_path": "/mnt", "scratch_gb": 70.0}
 
 
 class FakeChild:
@@ -229,6 +230,19 @@ async def test_job_needs_caps_aggregated():
     assert all(e[0] != "run" for e in o.children[0].log)
 
 
+async def test_scratch_cap():
+    # when the runner HAS a second disk, scratch_gb>=N is checked against it
+    o = FakeOrch(caps={"scratch_path": "/mnt", "scratch_gb": 70.0})
+    res = await Scheduler(o).run(Plan().add(Task("s", needs_caps=("scratch_gb>=40",),
+                                                 jobs=(Job("x", shell="x"),))))
+    assert res["s"].ok, res["s"]
+    # when the runner has NO second disk, a scratch requirement fails fast with a clear message
+    o2 = FakeOrch(caps={"scratch_path": "", "scratch_gb": 0.0})
+    res2 = await Scheduler(o2).run(Plan().add(Task("s2", needs_caps=("scratch_gb>=40",),
+                                                   jobs=(Job("x", shell="x"),))))
+    assert res2["s2"].failed and "second disk" in res2["s2"].error, res2["s2"]
+
+
 async def test_mem_disk_caps():
     o = FakeOrch(caps={"mem_gb": 7.0, "disk_gb": 4.0})
     t = Task("big", needs_caps=("mem_gb>=16", "disk_gb>=20"), jobs=(Job("x", shell="x"),))
@@ -258,6 +272,7 @@ def main():
     asyncio.run(test_missing_cap_fails_task_downstream_skipped())
     asyncio.run(test_implicit_caps_from_kind())
     asyncio.run(test_job_needs_caps_aggregated())
+    asyncio.run(test_scratch_cap())
     asyncio.run(test_mem_disk_caps())
     print("plan tests OK")
 

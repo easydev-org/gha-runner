@@ -362,19 +362,29 @@ def _cap_error(caps: dict, need: str) -> str:
     low = req.lower()
     if low in ("docker", "kvm", "python", "node"):
         return "" if caps.get(low) else f"missing capability {low!r}"
-    for key in ("mem_gb", "mem", "disk_gb", "disk"):
+    # numeric thresholds: mem/disk always exist; scratch is a SECOND disk that may be absent.
+    ranges = {
+        "mem_gb": ("mem_gb", "mem"), "mem": ("mem_gb", "mem"),
+        "disk_gb": ("disk_gb", "disk"), "disk": ("disk_gb", "disk"),
+        "scratch_gb": ("scratch_gb", "scratch"), "scratch": ("scratch_gb", "scratch"),
+    }
+    for prefix, (field, label) in ranges.items():
         for op in (">=", ">", "<=", "<"):
-            if low.startswith(key + op):
+            if low.startswith(prefix + op):
                 try:
-                    want = float(low[len(key) + len(op):].strip())
+                    want = float(low[len(prefix) + len(op):].strip())
                 except ValueError:
                     return f"bad capability {req!r}"
-                have = caps.get("mem_gb" if key.startswith("mem") else "disk_gb", 0) or 0
+                if field == "scratch_gb" and not caps.get("scratch_path"):
+                    return "needs a second disk (scratch) but this runner has none"
+                have = caps.get(field, 0) or 0
                 ok = {">=": have >= want, ">": have > want,
                       "<=": have <= want, "<": have < want}[op]
                 if ok:
                     return ""
-                return f"needs {key.replace('_gb','')} {op} {want:g}GB but runner has {have:g}GB"
+                where = caps.get("scratch_path") or ""
+                at = f" at {where}" if field == "scratch_gb" else ""
+                return f"needs {label} {op} {want:g}GB but runner has {have:g}GB{at}"
     return f"unknown capability {req!r}"
 
 
@@ -427,6 +437,11 @@ class Runner:
     def python_lang(self) -> str:
         # agentkit lang name; "python3" everywhere it exists, "python" on Windows-only installs.
         return self.caps.get("python_lang") or "python3"
+
+    @property
+    def scratch_path(self) -> str:
+        # a SECOND disk (/mnt, D:\) when the runner has one, else "" (write to the root/workspace instead).
+        return self.caps.get("scratch_path") or ""
 
 
 # ============================ Scheduler ============================
