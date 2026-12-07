@@ -4,7 +4,6 @@ Three objects, no ambiguity:
 
   Job    - the ONLY executable unit == one agent job (independent process/output). `kind` selects WHAT:
              "shell"   shell=<line>  (ALWAYS run as a BASH script on every OS, incl. Windows)
-             "script"  script=<src>, lang=...
              "python" / "node" / "powershell" / "cmd"  (whole scripts, no escaping)
              "docker"  action="up"|"down"|"pull"|"run"   (all docker goes through here)
              "file"    action="get"|"put"                (small or large, auto-chosen)
@@ -49,10 +48,8 @@ class Job:
     kind: str = "shell"
     action: str = ""                # sub-action for kind in {docker, file, release}
 
-    # shell / script
+    # shell (whole bash script) / shared extras
     shell: str = ""
-    script: str = ""
-    lang: str = "python3"
     args: tuple[str, ...] = ()
     cwd: str = ""
     env: dict[str, str] = field(default_factory=dict)
@@ -104,7 +101,7 @@ class Job:
     timeout: int = 900
     retries: int = 0
 
-    KINDS = ("shell", "script", "python", "node", "powershell", "pwsh", "cmd", "pip", "docker", "file", "release")
+    KINDS = ("shell", "python", "node", "powershell", "pwsh", "cmd", "pip", "docker", "file", "release")
 
     def validate(self) -> None:
         if not self.name:
@@ -113,8 +110,6 @@ class Job:
             raise ValueError(f"job {self.name!r}: unknown kind {self.kind!r} (want {self.KINDS})")
         if self.kind == "shell" and not self.shell:
             raise ValueError(f"job {self.name!r}: kind=shell needs shell=")
-        if self.kind == "script" and not self.script:
-            raise ValueError(f"job {self.name!r}: kind=script needs script=")
         if self.kind == "python":
             ok = (self.code or self.file or (self.call and ":" in self.call))
             if not ok:
@@ -646,9 +641,6 @@ class Scheduler:
             # there is no cmd.exe %VAR%/^ divergence. Implicit capability 'bash' fails fast if absent.
             return await c.run(script=j.shell, lang=r.bash_lang, args=list(j.args),
                                cwd=j.cwd, env=j.env, timeout=j.timeout)
-        if j.kind == "script":
-            return await c.run(script=j.script, lang=j.lang, args=list(j.args), cwd=j.cwd,
-                               env=j.env, timeout=j.timeout)
         if j.kind == "python":
             # A python JOB, like a shell job but python. We pass a COMPLETE SCRIPT to the agent
             # (script+lang) or an argv - NOT a POSIX shell line - so the exact same job runs on

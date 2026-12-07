@@ -66,7 +66,6 @@ def test_language_kinds_validate():
 
 def test_job_validate_kinds():
     Job("s", kind="shell", shell="x").validate()
-    Job("c", kind="script", script="print(1)").validate()
     Job("d", kind="docker", action="up", dir="ci").validate()
     Job("p", kind="docker", action="pull", image="alpine:3.20").validate()
     Job("r", kind="docker", action="run", image="alpine", command="echo hi").validate()
