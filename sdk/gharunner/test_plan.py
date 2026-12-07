@@ -7,6 +7,8 @@ from gharunner.plan import Plan, Task, Job, Scheduler
 # Default capabilities a fake runner reports (all present, plenty of RAM/disk).
 DEFAULT_CAPS = {"os": "linux", "arch": "amd64", "python": True, "python_cmd": "python3",
                 "python_lang": "python3", "node": True, "node_cmd": "node", "docker": True,
+                "bash": True, "bash_cmd": "bash", "pwsh": True, "pwsh_cmd": "pwsh",
+                "powershell": True, "winps": False, "winps_cmd": "",
                 "kvm": True, "mem_gb": 16.0, "disk_gb": 50.0}
 
 
@@ -183,6 +185,26 @@ async def test_no_install_when_no_job_needs_it():
     assert not any("pip install" in (x or "") for x in shells), shells
 
 
+async def test_bash_and_powershell_are_script_jobs():
+    # bash/powershell `code=` is sent as a whole SCRIPT (script+lang), never a shell string: tricky
+    # characters must survive verbatim, unchanged.
+    o = FakeOrch()
+    tricky_bash = r'''echo "$HOME and $(whoami) with \back\slash and a\ttab"; x="a b"'''
+    tricky_ps = r'''Write-Output "C:\path\to\file $env:USERPROFILE `"quoted`""'''
+    t = Task("t", jobs=(
+        Job("b", kind="bash", code=tricky_bash),
+        Job("p", kind="powershell", code=tricky_ps),
+    ))
+    res = await Scheduler(o).run(Plan().add(t))
+    assert res["t"].ok, res["t"]
+    log = o.children[0].log
+    runs = [e for e in log if e[0] == "run"]
+    # both went as `script=` (whole source), NOT via a shell line built from the code
+    scripts = [e[1] for e in runs]
+    assert any(tricky_bash in sc for sc in scripts), scripts
+    assert any(tricky_ps in sc for sc in scripts), scripts
+
+
 async def test_probe_runs_for_every_task():
     # a probe happens on the assigned runner BEFORE its jobs; two tasks -> two probes
     o = FakeOrch()
@@ -254,6 +276,7 @@ def main():
     asyncio.run(test_language_dispatch_builds_right_command())
     asyncio.run(test_python_kind_job_level_pip())
     asyncio.run(test_no_install_when_no_job_needs_it())
+    asyncio.run(test_bash_and_powershell_are_script_jobs())
     asyncio.run(test_probe_runs_for_every_task())
     asyncio.run(test_missing_cap_fails_task_downstream_skipped())
     asyncio.run(test_implicit_caps_from_kind())

@@ -103,7 +103,7 @@ class Job:
     timeout: int = 900
     retries: int = 0
 
-    KINDS = ("shell", "script", "python", "node", "pip", "docker", "file", "release")
+    KINDS = ("shell", "script", "python", "node", "bash", "powershell", "pwsh", "pip", "docker", "file", "release")
 
     def validate(self) -> None:
         if not self.name:
@@ -123,6 +123,9 @@ class Job:
         if self.kind == "node":
             if not (self.code or self.file):
                 raise ValueError(f"job {self.name!r}: kind=node needs code= or file=")
+        if self.kind in ("bash", "powershell", "pwsh"):
+            if not (self.code or self.file):
+                raise ValueError(f"job {self.name!r}: kind={self.kind} needs code= (the whole script) or file=")
         if self.kind == "pip":
             if not (self.packages or self.requirements):
                 raise ValueError(f"job {self.name!r}: kind=pip needs packages= or requirements=")
@@ -360,7 +363,7 @@ def _cap_error(caps: dict, need: str) -> str:
     """
     req = need.strip()
     low = req.lower()
-    if low in ("docker", "kvm", "python", "node"):
+    if low in ("docker", "kvm", "python", "node", "bash", "powershell", "pwsh"):
         return "" if caps.get(low) else f"missing capability {low!r}"
     # numeric thresholds against measured memory / disk (disk = the default workspace drive).
     ranges = {
@@ -393,7 +396,8 @@ def _caps_error(caps: dict, needs: tuple[str, ...] | list[str]) -> str:
 
 
 # A Job kind IMPLIES the capability it needs, so users get fail-fast protection without declaring it.
-_IMPLICIT_CAPS = {"python": "python", "pip": "python", "node": "node", "docker": "docker"}
+_IMPLICIT_CAPS = {"python": "python", "pip": "python", "node": "node", "docker": "docker",
+                  "bash": "bash", "powershell": "powershell", "pwsh": "powershell"}
 
 
 def _task_caps(t: "Task") -> tuple[str, ...]:
@@ -432,6 +436,24 @@ class Runner:
     def python_lang(self) -> str:
         # agentkit lang name; "python3" everywhere it exists, "python" on Windows-only installs.
         return self.caps.get("python_lang") or "python3"
+
+    @property
+    def bash_cmd(self) -> str:
+        return self.caps.get("bash_cmd") or "bash"
+
+    @property
+    def bash_lang(self) -> str:
+        # agentkit lang name: "bash" when present, else "sh" (always present on unix / Git Bash on win).
+        return "bash" if self.caps.get("bash") else "sh"
+
+    @property
+    def ps_cmd(self) -> str:
+        return self.caps.get("pwsh_cmd") or self.caps.get("winps_cmd") or "pwsh"
+
+    @property
+    def ps_lang(self) -> str:
+        # prefer PowerShell 7 (pwsh, cross-platform); fall back to Windows PowerShell on Windows.
+        return "pwsh" if self.caps.get("pwsh") else "powershell"
 
 
 
@@ -539,6 +561,24 @@ class Scheduler:
                 return await c.run(script=j.code, lang="node", args=list(j.args),
                                    cwd=j.cwd, env=j.env, timeout=j.timeout)
             argv = [r.node_cmd, j.file] + [str(a) for a in j.args]
+            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
+        if j.kind == "bash":
+            # A bash JOB: `code=` is a WHOLE bash script, sent as a script FILE (script+lang) and run
+            # by bash/sh - it is NEVER placed on a shell command line, so $VAR, "quotes", backslashes,
+            # $(...) and newlines are all literal. Write it in a Python triple-quoted string, no escaping.
+            if j.code:
+                return await c.run(script=j.code, lang=r.bash_lang, args=list(j.args),
+                                   cwd=j.cwd, env=j.env, timeout=j.timeout)
+            argv = [r.bash_cmd, j.file] + [str(a) for a in j.args]
+            return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
+        if j.kind in ("powershell", "pwsh"):
+            # A PowerShell JOB: `code=` is a WHOLE .ps1 script, sent as a script FILE and run by
+            # pwsh (PS7, cross-platform) or powershell.exe - never on a command line, so nothing is
+            # escaped. Write it in a triple-quoted string.
+            if j.code:
+                return await c.run(script=j.code, lang=r.ps_lang, args=list(j.args),
+                                   cwd=j.cwd, env=j.env, timeout=j.timeout)
+            argv = [r.ps_cmd, "-NoProfile", "-File", j.file] + [str(a) for a in j.args]
             return await c.run(argv=argv, cwd=j.cwd, env=j.env, timeout=j.timeout)
         if j.kind == "pip":
             # A dedicated "install libraries" job. argv (no shell), robust across PEP-668
