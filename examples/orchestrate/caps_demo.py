@@ -2,7 +2,7 @@
 """Task-dimension CAPABILITY PROBE demo.
 
 Each Task, once assigned a runner and before any Job runs, is measured on the agent:
-  os / arch / python / node / docker / kvm / mem_gb / disk_gb
+  os / arch / python / node / docker / kvm / mem_gb / disk_gb   (disk_gb = the default work drive)
 
 A Task declares what it needs (Task.needs_caps and/or Job.needs_caps, and job KINDS imply some:
 python/pip -> python, node -> node, docker -> docker). If a requirement is missing, that Task FAILS
