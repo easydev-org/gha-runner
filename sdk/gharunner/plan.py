@@ -571,11 +571,16 @@ class RunContext:
 
 class Scheduler:
     def __init__(self, orch: AsyncOrchestrator, *, idle_timeout: float = 120.0,
-                 max_per_os: int = 8, keep_warm: bool = False, collect_dir: str = "artifacts"):
+                 max_per_os: int = 8, keep_warm: bool = False, collect_dir: str = "artifacts",
+                 reuse_runners: bool = False):
         self.o = orch
         self.idle_timeout = idle_timeout
         self.max_per_os = max_per_os
         self.keep_warm = keep_warm
+        # Children are ephemeral GitHub runs: after a Task the child may finish/exit, so REUSING it for a
+        # later Task makes those jobs hang on a vanished agent. Default: one fresh child per Task; finish
+        # it when the Task ends. Set True only for long-lived runners you know persist.
+        self.reuse_runners = reuse_runners
         self.collect_dir = collect_dir
         self._idle: dict[str, list[Runner]] = {}
         self._live: dict[str, int] = {}
@@ -914,7 +919,10 @@ class Scheduler:
             try:
                 return await self._run_task(r, t)
             finally:
-                self._release(r)
+                if self.reuse_runners:
+                    self._release(r)
+                else:
+                    await self._finish(r)
 
         async def run_repeated(t: Task) -> TaskRun:
             # repeat>1: N copies in PARALLEL, each on its own runner; aggregate into one TaskRun.

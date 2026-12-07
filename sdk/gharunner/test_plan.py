@@ -133,11 +133,17 @@ async def test_task_dag_reuse():
          .add(Task("build", jobs=(Job("b", shell="b"),)))
          .add(Task("test", needs=("build",), jobs=(Job("t", shell="t"),)))
          .add(Task("pkg", needs=("test",), jobs=(Job("p", shell="p"),))))
+    # DEFAULT: one fresh child per Task (ephemeral GitHub runs; no reuse across Tasks)
     s = Scheduler(o)
     res = await s.run(p)
     assert all(r.ok for r in res.values())
     assert p.levels() == [["build"], ["test"], ["pkg"]]
-    assert len(o.spawned) == 1, o.spawned
+    assert len(o.spawned) == 3, o.spawned
+    # OPT-IN reuse: a single warm child serves all three Tasks
+    o2 = FakeOrch()
+    res2 = await Scheduler(o2, reuse_runners=True).run(p)
+    assert all(r.ok for r in res2.values())
+    assert len(o2.spawned) == 1, o2.spawned
 
 
 async def test_language_dispatch_builds_right_command():
@@ -312,8 +318,9 @@ async def test_probe_runs_for_every_task():
          .add(Task("b", needs=("a",), jobs=(Job("y", shell="y"),))))
     res = await Scheduler(o).run(p)
     assert all(r.ok for r in res.values()), res
-    probes = [e for e in o.children[0].log if e[0] == "probe"]
-    assert len(probes) >= 2, o.children[0].log  # per-TASK capability probe (reuse adds a liveness probe)
+    # one capability probe per Task, on whichever child served it (no reuse -> 2 children, 1 probe each)
+    probes = sum(1 for c in o.children for e in c.log if e[0] == "probe")
+    assert probes >= 2, probes
 
 
 async def test_missing_cap_fails_task_downstream_skipped():
