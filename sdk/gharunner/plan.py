@@ -74,11 +74,13 @@ class Job:
     token: str = ""
     token_env: str = "GH_TOKEN"
 
-    # python (kind="python"): call a FUNCTION, not a script.
-    file: str = ""                  # a .py file in the Task's upload (e.g. "ci/main.py")
-    func: str = ""                  # function name inside that file (or inside `call` module)
-    call: str = ""                  # alternative: "pkg.mod:func" (import an installed module)
-    kwargs: dict = field(default_factory=dict)   # keyword args passed to the function (JSON-safe)
+    # python / node / pip (language-specific job kinds)
+    file: str = ""                  # run this file (python: also for file+func; node: the .js)
+    code: str = ""                  # inline source to run directly (python -c / node -e)
+    func: str = ""                  # python: call this function inside `file`
+    call: str = ""                  # python: "pkg.mod:func" (import an installed module)
+    kwargs: dict = field(default_factory=dict)   # keyword args passed to func (JSON-safe)
+    packages: tuple[str, ...] = ()  # pip: packages to install
 
     # install (Job-level): run ON the runner before THIS job, once per runner+signature. Use it to get
     # the libraries a python/most jobs need. NOT applied to runners that never run this job.
@@ -91,7 +93,7 @@ class Job:
     timeout: int = 900
     retries: int = 0
 
-    KINDS = ("shell", "script", "python", "docker", "file", "release")
+    KINDS = ("shell", "script", "python", "node", "pip", "docker", "file", "release")
 
     def validate(self) -> None:
         if not self.name:
@@ -103,11 +105,17 @@ class Job:
         if self.kind == "script" and not self.script:
             raise ValueError(f"job {self.name!r}: kind=script needs script=")
         if self.kind == "python":
-            have_inline = bool(self.file and self.func)
-            have_call = bool(self.call and ":" in self.call)
-            if not (have_inline or have_call):
-                raise ValueError(f"job {self.name!r}: kind=python needs file=+func= (a function in the "
-                                 "uploaded folder) or call='pkg.mod:func'")
+            ok = (self.code or self.file or (self.call and ":" in self.call))
+            if not ok:
+                raise ValueError(f"job {self.name!r}: kind=python needs code= / file= / call='pkg:func'")
+            if self.func and not self.file and not self.call:
+                raise ValueError(f"job {self.name!r}: python func= needs file=")
+        if self.kind == "node":
+            if not (self.code or self.file):
+                raise ValueError(f"job {self.name!r}: kind=node needs code= or file=")
+        if self.kind == "pip":
+            if not (self.packages or self.requirements):
+                raise ValueError(f"job {self.name!r}: kind=pip needs packages= or requirements=")
         if self.kind == "docker":
             if self.action not in ("up", "down", "pull", "run"):
                 raise ValueError(f"job {self.name!r}: docker action must be up/down/pull/run")
@@ -402,18 +410,45 @@ class Scheduler:
             return await c.run(script=j.script, lang=j.lang, args=list(j.args), cwd=j.cwd,
                                env=j.env, timeout=j.timeout)
         if j.kind == "python":
-            # The user writes NO script: they name a function in the uploaded folder (file=+func=) or an
-            # installed module (call="pkg.mod:func"). A FIXED bootstrap imports and calls it.
-            if j.file:
-                mod, fn = j.file, j.func
-                mode = "file"
+            # A python JOB, like a shell job but python. Several natural forms:
+            #   code="..."            -> python3 -c "..."
+            #   file="ci/x.py"        -> python3 ci/x.py [args]
+            #   file="ci/x.py",func="f",kwargs={} -> import the file and CALL f(**kwargs)
+            #   call="pkg.mod:f"      -> import an installed module and call f(**kwargs)
+            if j.code:
+                cmd = "python3 -c " + shlex.quote(j.code)
+                if j.args:
+                    cmd += " " + " ".join(shlex.quote(a) for a in j.args)
+            elif j.file and not (j.func or j.call):
+                cmd = "python3 " + shlex.quote(j.file) + ((" " + " ".join(shlex.quote(a) for a in j.args)) if j.args else "")
             else:
-                mod, _, fn = j.call.partition(":")
-                mode = "call"
-            argv = [mode, mod, fn, json.dumps(j.kwargs)]
-            cmd = ("python3 -c " + shlex.quote(_PY_BOOT) + " " +
-                   " ".join(shlex.quote(a) for a in argv))
+                if j.file:
+                    mod, fn, mode = j.file, j.func, "file"
+                else:
+                    mod, _, fn = j.call.partition(":")
+                    mode = "call"
+                argv = [mode, mod, fn, json.dumps(j.kwargs)]
+                cmd = ("python3 -c " + shlex.quote(_PY_BOOT) + " " +
+                       " ".join(shlex.quote(a) for a in argv))
             return await c.run(shell=cmd, cwd=j.cwd, env=j.env, timeout=j.timeout)
+        if j.kind == "node":
+            if j.code:
+                cmd = "node -e " + shlex.quote(j.code)
+                if j.args:
+                    cmd += " " + " ".join(shlex.quote(a) for a in j.args)
+            else:
+                cmd = "node " + shlex.quote(j.file) + ((" " + " ".join(shlex.quote(a) for a in j.args)) if j.args else "")
+            return await c.run(shell=cmd, cwd=j.cwd, env=j.env, timeout=j.timeout)
+        if j.kind == "pip":
+            # A dedicated "install libraries" job. Robust across PEP-668 (macOS/Homebrew, Debian):
+            # --user, then --user --break-system-packages, then --break-system-packages.
+            pkgs = " ".join(shlex.quote(x) for x in j.packages)
+            if j.requirements:
+                pkgs = (pkgs + " " if pkgs else "") + "-r " + shlex.quote(j.requirements)
+            base = "python3 -m pip install --quiet "
+            shell = (f"{base}--user {pkgs} || {base}--user --break-system-packages {pkgs} "
+                     f"|| {base}--break-system-packages {pkgs}")
+            return await c.run(shell=shell, cwd=j.cwd, env=j.env, timeout=j.timeout)
         if j.kind == "docker":
             if j.action == "down":
                 return await c.docker_compose_down(j.dir, timeout=j.timeout)

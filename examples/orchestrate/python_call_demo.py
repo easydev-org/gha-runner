@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Declarative fan-out showing the three things this round added:
+"""Declarative fan-out with language-specific Job kinds, like shell is.
 
-  1. Job(kind="python", file=..., func=..., kwargs=...) - call a FUNCTION inside an uploaded folder,
-     no script file written by the user; the fixed bootstrap imports and calls it.
-  2. Task.pip / Task.setup - install libraries ON each runner before its jobs (once per runner).
-  3. Task.upload / Task.download - send a folder, pull files back.
+  kind="shell"   shell="make"
+  kind="python"  code="..." | file="x.py" | file="x.py",func="f",kwargs={...} | call="pkg:f"
+  kind="node"    code="..." | file="x.js"
+  kind="pip"     packages=("requests",) | requirements="ci/req.txt"   (a dedicated install job)
+  kind="docker"  action=up|down|pull|run
+  kind="file"    action=get|put
+  kind="release" action=upload|download
+
+python/node/pip are just job kinds now - no script/ bootstrap written by the user.
 
 Run where orchd is running (prints GHA_CONTROL=...).
 """
@@ -13,11 +18,10 @@ import asyncio
 from gharunner import AsyncOrchestrator
 from gharunner.plan import Plan, Task, Job
 
-# a module we upload and then CALL (not run as a script)
 LIB = '''
 import platform
-def report(label, extra=""):
-    return f"{label}: {platform.system()}-{platform.machine()} {extra}".strip()
+def report(label):
+    return f"{label}: {platform.system()}-{platform.machine()}"
 '''
 
 
@@ -26,20 +30,24 @@ async def main() -> int:
         Plan()
         .add(Task("linux", os="ubuntu-latest",
                   upload={"ci/lib.py": LIB},
-                  download=("out/r.txt",),
                   jobs=(
-            # call lib.report(...) - pip is on the JOB, so only the runner that runs this job installs
-            Job("report", kind="python", file="ci/lib.py", func="report",
-                kwargs={"label": "linux", "extra": "via-sdk"},
-                pip=("requests",), setup="echo deps-ready"),
-            Job("write", kind="shell",
-                shell='mkdir -p out && echo hi > out/r.txt && echo RESULT: wrote', needs=("report",)),
+            # a pip job installs a library once on this runner
+            Job("deps", kind="pip", packages=("requests",)),
+            # a python job: run inline code (like a shell job, but python)
+            Job("pycode", kind="python", code='import sys; print("py", sys.version_info[0])',
+                needs=("deps",)),
+            # a python job: CALL a function inside the uploaded folder
+            Job("pycall", kind="python", file="ci/lib.py", func="report", kwargs={"label": "linux"},
+                needs=("deps",)),
+            # a node job: run inline js
+            Job("node", kind="node", code='console.log("node", process.version)'),
         )))
         .add(Task("mac", os="macos-latest",
                   upload={"ci/lib.py": LIB},
                   jobs=(
-            Job("report", kind="python", file="ci/lib.py", func="report", kwargs={"label": "mac"},
-                pip=("requests",)),
+            Job("deps", kind="pip", packages=("requests",)),
+            Job("pycall", kind="python", file="ci/lib.py", func="report", kwargs={"label": "mac"},
+                needs=("deps",)),
         )))
     )
     print("levels:", plan.levels())
@@ -48,13 +56,11 @@ async def main() -> int:
 
     ok = True
     for name, tr in results.items():
-        js = ", ".join(f"{n}={'ok' if j.ok else 'FAIL('+ (j.error or '')[:120] +')'}" for n, j in tr.jobs.items())
-        extra = f" downloads={tr.downloads}" if tr.downloads else ""
-        print(f"  {name:6s} runner={tr.jobname:18s} ok={tr.ok} [{js}]{extra}")
-        # show the python job's printed return value
-        r = tr.jobs.get("report")
-        if r and r.result and r.result.output:
-            print("     report() ->", r.result.output[-1].strip())
+        js = ", ".join(f"{n}={'ok' if j.ok else 'FAIL'}" for n, j in tr.jobs.items())
+        print(f"  {name:6s} runner={tr.jobname:18s} ok={tr.ok} [{js}]")
+        for jn, jr in tr.jobs.items():
+            if jr.result and jr.result.output:
+                print(f"     {jn}: {jr.result.output[-1].strip()}")
         ok = ok and tr.ok
     return 0 if ok else 1
 

@@ -37,6 +37,21 @@ def test_task_requires_jobs():
     except ValueError as e: assert "at least one Job" in str(e)
 
 
+def test_language_kinds_validate():
+    Job("p1", kind="python", code="print(1)").validate()
+    Job("p2", kind="python", file="ci/a.py").validate()
+    Job("p3", kind="python", file="ci/a.py", func="f").validate()
+    Job("p4", kind="python", call="pkg.mod:f").validate()
+    Job("n1", kind="node", code="console.log(1)").validate()
+    Job("n2", kind="node", file="ci/a.js").validate()
+    Job("i1", kind="pip", packages=("requests",)).validate()
+    Job("i2", kind="pip", requirements="ci/req.txt").validate()
+    for bad in [Job("x", kind="python"), Job("y", kind="node"),
+                Job("z", kind="pip"), Job("w", kind="python", func="f")]:
+        try: bad.validate(); assert False, bad
+        except ValueError: pass
+
+
 def test_job_validate_kinds():
     Job("s", kind="shell", shell="x").validate()
     Job("c", kind="script", script="print(1)").validate()
@@ -114,6 +129,24 @@ async def test_task_dag_reuse():
     assert len(o.spawned) == 1, o.spawned
 
 
+async def test_language_dispatch_builds_right_command():
+    o = FakeOrch()
+    t = Task("t", jobs=(
+        Job("pyc", kind="python", code="print(42)"),
+        Job("pyf", kind="python", file="ci/a.py", func="f", kwargs={"x": 1}),
+        Job("nd", kind="node", code="console.log(1)"),
+        Job("pip", kind="pip", packages=("requests",)),
+    ))
+    s = Scheduler(o)
+    res = await s.run(Plan().add(t))
+    assert res["t"].ok, res["t"]
+    shells = [e[1] for e in o.children[0].log if e[0] == "run"]
+    assert any((x or "").startswith("python3 -c") for x in shells)          # python code
+    assert any("__step__" in (x or "") or "importlib" in (x or "") for x in shells)  # python func
+    assert any((x or "").startswith("node -e") for x in shells)             # node code
+    assert any("pip install" in (x or "") and "requests" in (x or "") for x in shells)  # pip
+
+
 async def test_python_kind_job_level_pip():
     o = FakeOrch()
     # pip is now on the JOB: only the runner that runs this python job installs it
@@ -141,11 +174,13 @@ async def test_no_install_when_no_job_needs_it():
 
 def main():
     test_task_requires_jobs()
+    test_language_kinds_validate()
     test_job_validate_kinds()
     test_job_levels()
     asyncio.run(test_dispatch_docker_and_file())
     asyncio.run(test_task_upload_and_download())
     asyncio.run(test_task_dag_reuse())
+    asyncio.run(test_language_dispatch_builds_right_command())
     asyncio.run(test_python_kind_job_level_pip())
     asyncio.run(test_no_install_when_no_job_needs_it())
     print("plan tests OK")
