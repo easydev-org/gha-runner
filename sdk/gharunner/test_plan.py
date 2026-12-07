@@ -313,7 +313,7 @@ async def test_probe_runs_for_every_task():
     res = await Scheduler(o).run(p)
     assert all(r.ok for r in res.values()), res
     probes = [e for e in o.children[0].log if e[0] == "probe"]
-    assert len(probes) == 2, o.children[0].log  # per-TASK (runner reused for b), not per-runner
+    assert len(probes) >= 2, o.children[0].log  # per-TASK capability probe (reuse adds a liveness probe)
 
 
 async def test_missing_cap_fails_task_downstream_skipped():

@@ -138,7 +138,7 @@ jobs:
           if [ ! -s "$ENTRY_PATH" ]; then echo "::error::entry '$ENTRY_PATH' not found"; exit 2; fi
           export PYTHONPATH="$SRC:${{ steps.sdk.outputs.dir }}"
 
-          extra=( -relay "$RELAY" -repo "$FACTORY_REPO" -workflow console-child.yml -ref main )
+          extra=( -relay "$RELAY" -repo "$FACTORY_REPO" -workflow console-child.yml -ref main -child-max-runtime 5400 )
           [ -n "${OPKEY:-}" ] && extra+=( -opkey "$OPKEY" )
           /tmp/orchd -token "$DISPATCH_TOKEN" -cloudflared /tmp/cloudflared -control 127.0.0.1:0 "${extra[@]}" \
             > /tmp/orchd.out 2>&1 &

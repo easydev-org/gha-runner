@@ -582,14 +582,36 @@ class Scheduler:
         self.runners: list[Runner] = []
         self.results: dict[str, TaskRun] = {}
 
-    async def _acquire(self, os_name: str) -> Runner:
+    async def _alive(self, r: Runner) -> bool:
+        """Is this reused runner's agent still there? A child self-exits after `finish()` or its
+        `max-runtime`; reusing a dead one makes every later job hang on a vanished agent. A cheap
+        probe decides."""
+        try:
+            caps = await r.child.probe()
+            return not (isinstance(caps, dict) and caps.get("error"))
+        except Exception:  # noqa: BLE001 - no agent / gone
+            return False
+
+    async def _take_idle(self, os_name: str) -> Runner | None:
         pool = self._idle.get(os_name, [])
-        if pool:
-            r = pool.pop(); r.state, r.last_active = "busy", time.monotonic(); return r
+        while pool:
+            r = pool.pop()
+            if await self._alive(r):
+                r.state, r.last_active = "busy", time.monotonic()
+                return r
+            # dead: forget it (it already exited; just drop from the live count)
+            self._live[os_name] = max(0, self._live.get(os_name, 0) - 1)
+        return None
+
+    async def _acquire(self, os_name: str) -> Runner:
+        r = await self._take_idle(os_name)
+        if r is not None:
+            return r
         while self._live.get(os_name, 0) >= self.max_per_os:
             await asyncio.sleep(0.2)
-            if self._idle.get(os_name):
-                r = self._idle[os_name].pop(); r.state, r.last_active = "busy", time.monotonic(); return r
+            r = await self._take_idle(os_name)
+            if r is not None:
+                return r
         r = Runner(child=await self.o.spawn(os_name), os=os_name, state="spawning")
         await r.child.wait_ready()
         r.state, r.last_active = "busy", time.monotonic()
