@@ -248,13 +248,38 @@ class Orchestrator:
         return child
 
     def put_workspace(self, child: Child, ws: Workspace, dest: str = "") -> int:
-        """Upload a whole folder to the child. Files land under `dest` (default: the child's root)."""
-        files = {}
+        """Upload a whole folder to the child. Files land under `dest` (default: the child's root).
+
+        Sent in BATCHES, not one giant JSON: a full source tree is hundreds of files and tens of
+        MB of base64, and a single multi-MB /put that straddles a ws write can drop the connection
+        (measured: 'websocket: close 1006' on a ~280-file tree). Each batch is bounded by count and
+        by total base64 bytes so no single request is huge.
+        """
+        pending: dict[str, str] = {}
+        pending_bytes = 0
+        written = 0
+        # ~4 MiB of base64 per batch (~3 MiB of raw), and a hard file-count cap.
+        MAX_BYTES = 4 << 20
+        MAX_FILES = 200
+
+        def flush():
+            nonlocal pending, pending_bytes, written
+            if not pending:
+                return
+            r = self._t.post("/put", {"jobname": child.jobname}, {"files": pending})
+            written += r.get("written", 0)
+            pending = {}
+            pending_bytes = 0
+
         for rel, data in ws.files.items():
             path = f"{dest.rstrip('/')}/{rel}" if dest else rel
-            files[path] = base64.b64encode(data).decode()
-        r = self._t.post("/put", {"jobname": child.jobname}, {"files": files})
-        return r.get("written", 0)
+            b64 = base64.b64encode(data).decode()
+            if pending and (pending_bytes + len(b64) > MAX_BYTES or len(pending) >= MAX_FILES):
+                flush()
+            pending[path] = b64
+            pending_bytes += len(b64)
+        flush()
+        return written
 
     def run(self, child: Child, *, shell: str = "", script: str = "", lang: str = "python3",
             argv: list[str] | None = None, args: list[str] | None = None, cwd: str = "",
