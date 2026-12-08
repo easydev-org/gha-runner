@@ -186,9 +186,9 @@ def _url(control: str, path: str, query: dict | None) -> str:
     return u
 
 
-def _read(req: urllib.request.Request) -> dict:
+def _read(req: urllib.request.Request, timeout: float = 3600) -> dict:
     try:
-        with urllib.request.urlopen(req, timeout=3600) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read()
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as e:
@@ -201,11 +201,12 @@ class _Transport:
     def __init__(self, control_url: str):
         self.control = control_url.rstrip("/")
 
-    def post(self, path: str, query: dict | None = None, body: dict | None = None) -> dict:
+    def post(self, path: str, query: dict | None = None, body: dict | None = None,
+             timeout: float = 3600) -> dict:
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(_url(self.control, path, query), data=data, method="POST",
                                      headers={"Content-Type": "application/json"})
-        return _read(req)
+        return _read(req, timeout=timeout)
 
     def get(self, path: str, query: dict | None = None):
         return _read(urllib.request.Request(_url(self.control, path, query), method="GET"))
@@ -280,7 +281,10 @@ class Orchestrator:
 
     def finish(self, child: Child) -> None:
         """Ask the child's agent to exit cleanly (0) so its GitHub run ends SUCCESS, not cancelled."""
-        self._t.post("/finish", {"jobname": child.jobname})
+        # BOUNDED: the agent may already be gone (child self-exited); an unbounded dial would hang
+        # the whole scheduler (MEASURED: nixos prepare ok -> smoke never dispatched because
+        # _finish blocked). 30s then give up; _finish() still marks the runner dead.
+        self._t.post("/finish", {"jobname": child.jobname}, timeout=30)
 
     def run_after(self, child: Child, deps: list[Child] | None = None, **kw) -> JobResult:
         """Run on `child`. `deps` are used only as a documentation/guard barrier: they are assumed to
@@ -292,7 +296,7 @@ class Orchestrator:
         return self.run(child, **kw)
 
     def cancel(self, child: Child) -> None:
-        self._t.post("/cancel", {"jobname": child.jobname})
+        self._t.post("/cancel", {"jobname": child.jobname}, timeout=30)
 
     def cancel_all(self) -> None:
         self._t.post("/cancel_all")
