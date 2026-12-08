@@ -33,7 +33,7 @@ on:
           reproducible; empty or "latest" tracks the newest release.
         required: false
         type: string
-        default: v0.5.0
+        default: v0.5.1
   workflow_call:
     inputs:
       path:
@@ -64,7 +64,7 @@ on:
           and does NOT compile ghactrl from source on every run. Override to test a newer orchd.
         required: false
         type: string
-        default: 'v0.5.2'
+        default: 'v0.5.1'
     secrets:
       RUNNERS_APP_PRIVATE_KEY:
         required: false
