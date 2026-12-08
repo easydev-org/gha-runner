@@ -313,14 +313,19 @@ class Plan:
     def presets(self) -> dict[str, list[str]]:
         return dict(self._presets)
 
-    def select(self, targets="all") -> list[str]:
+    def select(self, targets="all", *, follow_deps=True) -> list[str]:
         """Resolve a run target into the set of Task names to run, INCLUDING the transitive dependency
         closure (a Task always brings the Tasks it `needs`). Accepts:
             "all"                     -> every Task
             "compile"                 -> a preset defined with .preset(...)
             "build"                   -> a single Task name
             ["check", "compile"]      -> several names / presets mixed
-        Unknown names raise ValueError."""
+        Unknown names raise ValueError.
+
+        `follow_deps=False` returns ONLY the named Tasks, WITHOUT pulling their `needs`. Use it to run
+        a Task whose dependency is already satisfied OUTSIDE this run - e.g. smoke-only for a guest
+        whose disk is already published to ghcr, so the slow prepare/build is skipped. The scheduler's
+        `upstream_block` treats a `needs` that is not in `results` as "no information" and lets it run."""
         if targets is None or targets == "all" or targets == ["all"]:
             roots = list(self._tasks)
         else:
@@ -349,7 +354,8 @@ class Plan:
                 raise ValueError(f"target needs unknown task {n!r}")
             seen.add(n)
             out.append(n)
-            stack.extend(self._tasks[n].needs)
+            if follow_deps:
+                stack.extend(self._tasks[n].needs)
         # keep topological order
         order = self.toposort()
         return [n for n in order if n in seen]
@@ -903,14 +909,16 @@ class Scheduler:
                 tr.error = (tr.error + f"; download {path}: {e}").strip("; ")
         return tr
 
-    async def run(self, plan: Plan, targets="all") -> dict[str, TaskRun]:
+    async def run(self, plan: Plan, targets="all", *, no_deps=False) -> dict[str, TaskRun]:
         """Run a Plan. `targets` selects WHAT to run (and pulls in its dependencies):
              "all"                 every Task
              "compile"             a preset (plan.preset("compile", [...]) ) OR a single Task name
              ["check", "compile"]  several names/presets mixed
-        Tasks not selected are not run at all (not even as dependencies of nothing)."""
+        Tasks not selected are not run at all (not even as dependencies of nothing).
+        `no_deps=True` runs ONLY the selected Tasks, not their `needs` (e.g. smoke-only for a guest
+        whose disk is already published)."""
         plan.validate()
-        selected = set(plan.select(targets))
+        selected = set(plan.select(targets, follow_deps=not no_deps))
         pending = set(selected)
         inflight: dict[str, asyncio.Task] = {}
 
