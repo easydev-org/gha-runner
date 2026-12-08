@@ -27,6 +27,7 @@ on:
       entry: { description: entry script, required: false, type: string, default: 'ci.py' }
       targets: { description: "all | name | a,b", required: false, type: string, default: all }
       relay: { description: relay wss url ('' = quick mode), required: false, type: string, default: '' }
+      debug: { description: "true = keep a FAILED task's runner alive+idle for inspection (do not cancel)", required: false, type: string, default: 'false' }
       ghactrl_version:
         description: >-
           ghactrl release tag whose ghactrl-orchd-linux-amd64 to run. A concrete tag (e.g. v0.5.0) is
@@ -58,6 +59,13 @@ on:
         required: false
         type: string
         default: ''
+      debug:
+        description: >-
+          "true" keeps a FAILED Task's runner alive and marks it idle (state=idle) for inspection
+          instead of cancelling it; a Task that succeeds still finishes normally.
+        required: false
+        type: string
+        default: 'false'
       ghactrl_version:
         description: >-
           ghactrl release to download the orchd daemon from (e.g. v0.5.0). Pinned so CI is reproducible
@@ -146,6 +154,7 @@ jobs:
           SCRIPT_DIR: ${{ inputs.path }}
           ENTRY: ${{ inputs.entry }}
           GHA_TARGETS: ${{ inputs.targets }}
+          GHA_DEBUG: ${{ inputs.debug }}
           RELAY: ${{ inputs.relay }}
           OPKEY: ${{ secrets.GHACTRL_OPERATOR_KEY }}
           FACTORY_REPO: easydev-org/gha-runner
@@ -172,7 +181,13 @@ jobs:
           set +e
           python3 "$ENTRY_PATH"
           rc=$?
-          if [ "$rc" -ne 0 ]; then curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null 2>&1 || true; fi
+          # With debug, do NOT cancel_all on failure: a FAILED task's runner was kept alive+idle
+          # (debug) and must survive so the user can inspect it. (This only helps in EXTERNAL relay
+          # mode: in quick mode this process owns the tunnel, so killing orchd also drops the relay;
+          # held runners then reconnect if a shared relay is configured.)
+          if [ "$rc" -ne 0 ] && [ "${GHA_DEBUG:-false}" != "true" ]; then
+            curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null 2>&1 || true
+          fi
           kill $ORCHD_PID 2>/dev/null || true
           echo "=== orchd log ==="; tail -40 /tmp/orchd.out
           exit $rc

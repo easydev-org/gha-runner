@@ -600,11 +600,15 @@ class RunContext:
 class Scheduler:
     def __init__(self, orch: AsyncOrchestrator, *, idle_timeout: float = 120.0,
                  max_per_os: int = 8, keep_warm: bool = False, collect_dir: str = "artifacts",
-                 reuse_runners: bool = False):
+                 reuse_runners: bool = False, debug: bool = False):
         self.o = orch
         self.idle_timeout = idle_timeout
         self.max_per_os = max_per_os
         self.keep_warm = keep_warm
+        # debug=True: when a Task FAILS, do NOT finish/cancel its runner - keep the agent online and
+        # mark it `idle` in the relay so the user can inspect the live machine (`run --job <jobname>
+        # --line ...`). A Task that SUCCEEDS still finishes normally.
+        self.debug = debug
         # Children are ephemeral GitHub runs: after a Task the child may finish/exit, so REUSING it for a
         # later Task makes those jobs hang on a vanished agent. Default: one fresh child per Task; finish
         # it when the Task ends. Set True only for long-lived runners you know persist.
@@ -953,14 +957,26 @@ class Scheduler:
 
         async def run_one(t: Task):
             r = await self._acquire(t.os)
+            tr = None
             try:
-                return await self._run_task(r, t)
+                tr = await self._run_task(r, t)
+                return tr
             finally:
+                held = self.debug and tr is not None and not tr.ok and not tr.skipped
                 if self.reuse_runners:
                     self._release(r)
+                elif held:
+                    # debug: keep the failed runner's agent ALIVE and mark it idle so the user can
+                    # inspect the live machine. It is not reused and not finished; it lingers until
+                    # the run ends (or the agent's own max-runtime expires).
+                    try:
+                        await asyncio.to_thread(self.o._sync.set_state, r.child._c, "idle")
+                    except Exception:
+                        pass
+                    print("  [debug] kept runner %s alive (state=idle) after %s FAILED"
+                          % (r.child.jobname, t.name), flush=True)
                 else:
                     await self._finish(r)
-
         async def run_repeated(t: Task) -> TaskRun:
             # repeat>1: N copies in PARALLEL, each on its own runner; aggregate into one TaskRun.
             if t.repeat <= 1:
@@ -1097,13 +1113,16 @@ def _targets_from_env() -> str | list[str]:
     return parts[0] if len(parts) == 1 else parts
 
 
-async def _plan_run(self: Plan, orch: AsyncOrchestrator, targets=None, no_deps=None, **sched_kw) -> dict[str, TaskRun]:
+async def _plan_run(self: Plan, orch: AsyncOrchestrator, targets=None, no_deps=None, debug=None, **sched_kw) -> dict[str, TaskRun]:
     """Run the Plan. `targets` picks a run set; when omitted it comes from GHA_TARGETS (the workflow's
     `targets` input), falling back to "all". `no_deps=None` lets a no_deps PRESET decide; True/False
-    forces smoke-only on/off."""
+    forces smoke-only on/off. `debug=None` reads GHA_DEBUG from the environment (the workflow's `debug`
+    input); True keeps a FAILED task's runner alive and idle for inspection."""
     if targets is None:
         targets = _targets_from_env()
-    return await Scheduler(orch, **sched_kw).run(self, targets=targets, no_deps=no_deps)
+    if debug is None:
+        debug = (__import__("os").environ.get("GHA_DEBUG") or "").strip().lower() in ("1", "true", "yes")
+    return await Scheduler(orch, debug=bool(debug), **sched_kw).run(self, targets=targets, no_deps=no_deps)
 
 
 Plan.run = _plan_run  # type: ignore[attr-defined]

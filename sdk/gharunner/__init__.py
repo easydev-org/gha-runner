@@ -323,6 +323,11 @@ class Orchestrator:
     def cancel(self, child: Child) -> None:
         self._t.post("/cancel", {"jobname": child.jobname}, timeout=30)
 
+    def set_state(self, child: Child, state: str) -> None:
+        """Set the child's registry state in the relay: "running" | "idle". "idle" marks a debug-held
+        failed runner (or a sandbox) so `ghactrl-cli ps` shows it and it stays drivable."""
+        self._t.post("/state", {"jobname": child.jobname, "state": state}, timeout=15)
+
     def cancel_all(self) -> None:
         self._t.post("/cancel_all")
 
