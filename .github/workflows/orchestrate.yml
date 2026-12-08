@@ -72,7 +72,7 @@ on:
           and does NOT compile ghactrl from source on every run. Override to test a newer orchd.
         required: false
         type: string
-        default: 'v0.5.3'
+        default: 'v0.6.0'
     secrets:
       RUNNERS_APP_PRIVATE_KEY:
         required: false
