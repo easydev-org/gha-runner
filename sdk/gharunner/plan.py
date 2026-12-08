@@ -288,6 +288,9 @@ class Plan:
     def __init__(self, tasks: list[Task] | None = None):
         self._tasks: dict[str, Task] = {}
         self._presets: dict[str, list[str]] = {}
+        # Presets whose tasks must run WITHOUT their `needs` (e.g. smoke-only: the disk is already
+        # published, so prepare is skipped). This is a property of the PRESET, not of a task-name suffix.
+        self._preset_no_deps: set[str] = set()
         for t in tasks or []:
             self.add(t)
 
@@ -303,15 +306,29 @@ class Plan:
     def __contains__(self, name): return name in self._tasks
     def names(self) -> list[str]: return list(self._tasks)
 
-    def preset(self, name: str, tasks: "str | list[str] | tuple[str, ...]") -> "Plan":
+    def preset(self, name: str, tasks: "str | list[str] | tuple[str, ...]", *,
+               no_deps: bool = False) -> "Plan":
         """Name a RUN SET: a subset of tasks to run together (e.g. "check", "compile", "ci").
-        Then `plan.run(orch, targets="compile")` runs just those (plus their dependencies)."""
+        Then `plan.run(orch, targets="compile")` runs just those (plus their dependencies).
+
+        `no_deps=True` marks this preset as running its tasks WITHOUT their `needs` - use it for a
+        smoke-only set whose disks are already published, so the slow prepare/build is skipped."""
         self._presets[name] = [tasks] if isinstance(tasks, str) else list(tasks)
+        if no_deps:
+            self._preset_no_deps.add(name)
+        else:
+            self._preset_no_deps.discard(name)
         return self
 
     @property
     def presets(self) -> dict[str, list[str]]:
         return dict(self._presets)
+
+    def preset_runs_no_deps(self, targets) -> bool:
+        """True if ANY named target is a no_deps preset (smoke-only). A single plain task name is not."""
+        if isinstance(targets, str):
+            targets = [targets]
+        return any(t in self._preset_no_deps for t in (targets or []))
 
     def select(self, targets="all", *, follow_deps=True) -> list[str]:
         """Resolve a run target into the set of Task names to run, INCLUDING the transitive dependency
@@ -322,10 +339,15 @@ class Plan:
             ["check", "compile"]      -> several names / presets mixed
         Unknown names raise ValueError.
 
-        `follow_deps=False` returns ONLY the named Tasks, WITHOUT pulling their `needs`. Use it to run
-        a Task whose dependency is already satisfied OUTSIDE this run - e.g. smoke-only for a guest
-        whose disk is already published to ghcr, so the slow prepare/build is skipped. The scheduler's
-        `upstream_block` treats a `needs` that is not in `results` as "no information" and lets it run."""
+        If a named preset was declared with `no_deps=True` (smoke-only: disk already published), its
+        Tasks are selected WITHOUT pulling their `needs`. `follow_deps=False` forces that for plain
+        names too. The scheduler's `upstream_block` treats a `needs` absent from `results` as "no
+        information" and lets the task run."""
+        if isinstance(targets, str):
+            targets = [targets]
+        # DERIVE follow_deps from a no_deps PRESET unless the caller forced follow_deps=False.
+        if follow_deps and targets and any(t in self._preset_no_deps for t in targets):
+            follow_deps = False
         if targets is None or targets == "all" or targets == ["all"]:
             roots = list(self._tasks)
         else:
@@ -909,16 +931,23 @@ class Scheduler:
                 tr.error = (tr.error + f"; download {path}: {e}").strip("; ")
         return tr
 
-    async def run(self, plan: Plan, targets="all", *, no_deps=False) -> dict[str, TaskRun]:
+    async def run(self, plan: Plan, targets="all", *, no_deps=None) -> dict[str, TaskRun]:
         """Run a Plan. `targets` selects WHAT to run (and pulls in its dependencies):
              "all"                 every Task
              "compile"             a preset (plan.preset("compile", [...]) ) OR a single Task name
              ["check", "compile"]  several names/presets mixed
         Tasks not selected are not run at all (not even as dependencies of nothing).
-        `no_deps=True` runs ONLY the selected Tasks, not their `needs` (e.g. smoke-only for a guest
-        whose disk is already published)."""
+
+        `no_deps`: None (default) = let the PRESET decide (a preset declared with no_deps=True, e.g.
+        smoke-only, runs without its `needs`); True/False = force it for every target."""
         plan.validate()
-        selected = set(plan.select(targets, follow_deps=not no_deps))
+        if no_deps is None:
+            follow = True  # select() flips this itself when a named preset is a no_deps preset
+            selected = set(plan.select(targets, follow_deps=follow))
+            eff_no_deps = plan.preset_runs_no_deps(targets if isinstance(targets, list) else [targets])
+        else:
+            selected = set(plan.select(targets, follow_deps=not no_deps))
+            eff_no_deps = no_deps
         pending = set(selected)
         inflight: dict[str, asyncio.Task] = {}
 
@@ -978,7 +1007,7 @@ class Scheduler:
             # already published), so it is ready as soon as it is pending - do NOT wait for a prepare
             # that this run was told to skip.
             ready = [t for t in plan._tasks.values()
-                     if t.name in pending and (no_deps or all(d in self.results for d in t.needs))]
+                     if t.name in pending and (eff_no_deps or all(d in self.results for d in t.needs))]
             for t in ready:
                 pending.discard(t.name)
                 progressed = True
@@ -1068,9 +1097,10 @@ def _targets_from_env() -> str | list[str]:
     return parts[0] if len(parts) == 1 else parts
 
 
-async def _plan_run(self: Plan, orch: AsyncOrchestrator, targets=None, no_deps=False, **sched_kw) -> dict[str, TaskRun]:
+async def _plan_run(self: Plan, orch: AsyncOrchestrator, targets=None, no_deps=None, **sched_kw) -> dict[str, TaskRun]:
     """Run the Plan. `targets` picks a run set; when omitted it comes from GHA_TARGETS (the workflow's
-    `targets` input), falling back to "all". `no_deps` runs only the selected Tasks (smoke-only)."""
+    `targets` input), falling back to "all". `no_deps=None` lets a no_deps PRESET decide; True/False
+    forces smoke-only on/off."""
     if targets is None:
         targets = _targets_from_env()
     return await Scheduler(orch, **sched_kw).run(self, targets=targets, no_deps=no_deps)
