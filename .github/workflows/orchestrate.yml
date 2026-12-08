@@ -27,6 +27,13 @@ on:
       entry: { description: entry script, required: false, type: string, default: 'ci.py' }
       targets: { description: "all | name | a,b", required: false, type: string, default: all }
       relay: { description: relay wss url ('' = quick mode), required: false, type: string, default: '' }
+      ghactrl_version:
+        description: >-
+          ghactrl release tag whose ghactrl-orchd-linux-amd64 to run. A concrete tag (e.g. v0.5.0) is
+          reproducible; empty or "latest" tracks the newest release.
+        required: false
+        type: string
+        default: v0.5.0
   workflow_call:
     inputs:
       path:
@@ -51,6 +58,13 @@ on:
         required: false
         type: string
         default: ''
+      ghactrl_version:
+        description: >-
+          ghactrl release to download the orchd daemon from (e.g. v0.5.0). Pinned so CI is reproducible
+          and does NOT compile ghactrl from source on every run. Override to test a newer orchd.
+        required: false
+        type: string
+        default: 'v0.5.0'
     secrets:
       RUNNERS_APP_PRIVATE_KEY:
         required: false
@@ -71,19 +85,13 @@ jobs:
       - name: checkout caller repo
         uses: actions/checkout@v4
 
-      # 2) checkout the runner factory (gha-runner) + ghactrl (orchd source) into subdirs. We do NOT
-      #    pollute the caller's tree; they live under .gha/ so PYTHONPATH can point at the caller folder.
+      # 2) checkout the runner factory (gha-runner) into .gha/ (we do NOT pollute the caller's tree).
+      #    orchd is DOWNLOADED (a released binary), not built from ghactrl source — see below.
       - name: checkout gha-runner (runner factory)
         uses: actions/checkout@v4
         with:
           repository: easydev-org/gha-runner
           path: .gha/factory
-
-      - name: checkout ghactrl (orchd source)
-        uses: actions/checkout@v4
-        with:
-          repository: easydev-org/ghactrl
-          path: .gha/ghactrl
 
       # 3) install the gharunner SDK so the caller's script can `import gharunner`.
       - name: locate gharunner SDK
@@ -94,9 +102,6 @@ jobs:
           if [ -d "$GITHUB_WORKSPACE/sdk/gharunner" ]; then echo "dir=$GITHUB_WORKSPACE/sdk" >> "$GITHUB_OUTPUT"
           else echo "dir=$GITHUB_WORKSPACE/.gha/factory/sdk" >> "$GITHUB_OUTPUT"; fi
 
-      - uses: actions/setup-go@v5
-        with: { go-version: 'stable' }
-
       - name: install cloudflared
         run: |
           set -euo pipefail
@@ -104,14 +109,22 @@ jobs:
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x /tmp/cloudflared
 
-      - name: build orchd
-        working-directory: .gha/ghactrl
-        # GOWORK=off: the CALLER repo may have a go.work at its root (easy-vcs does). Go
-        # searches PARENT dirs for go.work, so building here would otherwise pick up the
-        # caller's workspace, which does not list .gha/ghactrl, and resolve ./cmd/orchd
-        # against the CALLER's module ('does not contain package .../cmd/orchd'). Off
-        # forces ghactrl's OWN go.mod.
-        run: GOWORK=off CGO_ENABLED=0 go build -o /tmp/orchd ./cmd/orchd
+      # DOWNLOAD orchd, do NOT build ghactrl from source. The daemon is a released,
+      # versioned binary (ghactrl release `ghactrl_version`); compiling it every CI
+      # run was slow and broke on callers that ship a root go.work. Downloading it is
+      # reproducible and immune to the caller's Go setup.
+      - name: download orchd (prebuilt, pinned)
+        run: |
+          set -euo pipefail
+          v="${{ inputs.ghactrl_version }}"
+          case "$v" in
+            ""|latest) url="https://github.com/easydev-org/ghactrl/releases/latest/download/ghactrl-orchd-linux-amd64" ;;
+            *)         url="https://github.com/easydev-org/ghactrl/releases/download/${v}/ghactrl-orchd-linux-amd64" ;;
+          esac
+          echo "downloading $url"
+          curl -fsSL -o /tmp/orchd "$url"
+          chmod +x /tmp/orchd
+          echo "orchd downloaded (version requested: ${v:-latest})"
 
       # 3.5) the orchestrator dispatches console-child.yml in the RUNNER FACTORY repo (a DIFFERENT repo),
       # which the caller's GITHUB_TOKEN cannot do. Mint a short-lived App token scoped to gha-runner.
