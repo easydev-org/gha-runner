@@ -820,7 +820,7 @@ class Scheduler:
                 jr.result = await self._dispatch(r, j)
                 if jr.result.ok:
                     return jr
-                jr.error = f"exit {jr.result.exit}"
+                jr.error = (jr.result.error or f"exit {jr.result.exit}")
             except Exception as e:  # noqa: BLE001
                 jr.error = str(e)
             if attempt <= j.retries:
