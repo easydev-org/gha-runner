@@ -106,7 +106,12 @@ jobs:
 
       - name: build orchd
         working-directory: .gha/ghactrl
-        run: CGO_ENABLED=0 go build -o /tmp/orchd ./cmd/orchd
+        # GOWORK=off: the CALLER repo may have a go.work at its root (easy-vcs does). Go
+        # searches PARENT dirs for go.work, so building here would otherwise pick up the
+        # caller's workspace, which does not list .gha/ghactrl, and resolve ./cmd/orchd
+        # against the CALLER's module ('does not contain package .../cmd/orchd'). Off
+        # forces ghactrl's OWN go.mod.
+        run: GOWORK=off CGO_ENABLED=0 go build -o /tmp/orchd ./cmd/orchd
 
       # 3.5) the orchestrator dispatches console-child.yml in the RUNNER FACTORY repo (a DIFFERENT repo),
       # which the caller's GITHUB_TOKEN cannot do. Mint a short-lived App token scoped to gha-runner.
