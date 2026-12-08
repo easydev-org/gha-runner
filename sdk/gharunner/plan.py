@@ -974,9 +974,12 @@ class Scheduler:
 
         while pending or inflight:
             progressed = False
-            for t in plan.ready(set(self.results)):
-                if t.name not in pending:
-                    continue
+            # no_deps (smoke-only): a selected Task's `needs` are satisfied EXTERNALLY (the disk is
+            # already published), so it is ready as soon as it is pending - do NOT wait for a prepare
+            # that this run was told to skip.
+            ready = [t for t in plan._tasks.values()
+                     if t.name in pending and (no_deps or all(d in self.results for d in t.needs))]
+            for t in ready:
                 pending.discard(t.name)
                 progressed = True
                 block = upstream_block(t)
