@@ -60,7 +60,14 @@ jobs:
         with:
           release: v0.4.0
           label: ${{ inputs.os }}
+          # The agent's OWN caps. `max-runtime` comfortably exceeds the longest single job (a NixOS
+          # prepare build is ~11 minutes); the job's `timeout-minutes` is the real outer bound.
           max-runtime: ${{ inputs.max-runtime }}
-          max-seconds: "660"
-          max-downtime: "60"
+          # Tolerate a relay restart / long network blink before the agent self-exits.
+          max-downtime: "300"
+          # DO NOT hard-kill the agent on a fixed foreground timeout: the old `max-seconds: "660"`
+          # killed it mid-build on any job longer than 11 minutes (NixOS), which surfaced as a false
+          # "agent unreachable" and a failed prepare. Let `timeout-minutes` (below) and the agent's own
+          # max-runtime bound it instead.
+          max-seconds: "0"
           sudo: "false"
