@@ -1065,12 +1065,12 @@ def _targets_from_env() -> str | list[str]:
     return parts[0] if len(parts) == 1 else parts
 
 
-async def _plan_run(self: Plan, orch: AsyncOrchestrator, targets=None, **sched_kw) -> dict[str, TaskRun]:
+async def _plan_run(self: Plan, orch: AsyncOrchestrator, targets=None, no_deps=False, **sched_kw) -> dict[str, TaskRun]:
     """Run the Plan. `targets` picks a run set; when omitted it comes from GHA_TARGETS (the workflow's
-    `targets` input), falling back to "all"."""
+    `targets` input), falling back to "all". `no_deps` runs only the selected Tasks (smoke-only)."""
     if targets is None:
         targets = _targets_from_env()
-    return await Scheduler(orch, **sched_kw).run(self, targets=targets)
+    return await Scheduler(orch, **sched_kw).run(self, targets=targets, no_deps=no_deps)
 
 
 Plan.run = _plan_run  # type: ignore[attr-defined]
