@@ -57,6 +57,12 @@ jobs:
           GHACTRL_SRC: ${{ github.workspace }}/ghactrl
           # the SDK on EVERY child job's PYTHONPATH (see the checkout above)
           PYTHONPATH: ${{ github.workspace }}/.sdk/sdk
+          # EXPOSE the child run's token to jobs the agent spawns: an `image` Task
+          # needs it to `docker login ghcr.io` and push (packages:write is declared
+          # for this workflow). Without this, GITHUB_TOKEN is absent in the agent's
+          # environment and a push silently no-ops.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
         with:
           release: v0.4.0
           label: ${{ inputs.os }}
