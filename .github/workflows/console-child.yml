@@ -46,8 +46,14 @@ jobs:
         with:
           repository: easydev-org/gha-runner
           path: .sdk
-      - name: install httpx for the SDK's OCI client
-        run: python3 -m pip install --quiet --break-system-packages httpx || python3 -m pip install --quiet --user httpx
+      - name: install httpx for the SDK's OCI client (best-effort; macOS/Homebrew python may block it)
+        run: |
+          # httpx is only needed when a child runs the PYTHON SDK's OCI file jobs. The agent is Go; a child
+          # that runs Go/shell steps does not need it. So this is BEST-EFFORT: never fail the child here.
+          python3 -m pip install --quiet --break-system-packages httpx 2>/dev/null \
+            || python3 -m pip install --quiet --user --break-system-packages httpx 2>/dev/null \
+            || python3 -m pip install --quiet --user httpx 2>/dev/null \
+            || echo "::warning::httpx not installed (macOS externally-managed python); only python OCI jobs need it"
 
       - uses: actions/setup-go@v5
         with: { go-version: 'stable' }
