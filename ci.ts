@@ -1,11 +1,8 @@
-// gha-runner's OWN CI — written as an easy-action-engine plan (this repo used to have no ci at all).
-// It is the same dogfood pattern as easy-action-engine's own `ci.ts`: the orchestrator factory now
-// checks itself with the engine it ships. Driven by .github/workflows/ci.yml with `entry: ci.ts`.
+// gha-runner's OWN CI — written as an easy-action-engine plan. The factory checks itself with the engine
+// it ships. Driven by .github/workflows/ci.yml with `entry: ci.ts` (the orchestrator's `.ts` path).
 //
-// Tasks:
-//   lint       — python syntax check of the SDK (compileall)
-//   test-linux — the SDK's own plan tests (gharunner.test_plan), pure-python, no runner needed
-//   test-macos — the same suite on macOS (the factory targets mac too)
+// Linux only: every step / task targets ubuntu-26.04 (and ubuntu-26.04-arm for the arm build), because
+// the engine's steps are Linux-only by design. The SDK is pure python, so the plan test needs nothing else.
 import { plan, core, python } from "easy-action-engine";
 
 export default plan("gha-runner")
@@ -20,7 +17,7 @@ export default plan("gha-runner")
         ].join("\n"),
       }))
 
-  .guest("test-linux")
+  .guest("test", "ubuntu-26.04")
     .build()
       .step(core.checkout({ repo: "easydev-org/gha-runner", ref: "main" }))
       // the SDK is pure python; its plan tests run with no runner (FakeChild), so plain python3 is enough
@@ -28,13 +25,13 @@ export default plan("gha-runner")
         code: "import sys; sys.path.insert(0, 'sdk'); import gharunner.test_plan as t; t.main()",
       }))
 
-  .guest("test-macos", "macos-latest")
+  .guest("test-arm", "ubuntu-26.04-arm")
     .build()
       .step(core.checkout({ repo: "easydev-org/gha-runner", ref: "main" }))
       .step(python.script({
         code: "import sys; sys.path.insert(0, 'sdk'); import gharunner.test_plan as t; t.main()",
       }))
 
-  .preset("fast", ["lint", "test-linux"])
-  .preset("test", ["lint", "test-linux", "test-macos"])
-  .preset("all", ["lint", "test-linux", "test-macos"]);
+  .preset("fast", ["lint", "test"])
+  .preset("test", ["lint", "test", "test-arm"])
+  .preset("all", ["lint", "test", "test-arm"]);
