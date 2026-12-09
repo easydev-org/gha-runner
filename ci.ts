@@ -3,9 +3,9 @@
 //
 // Linux only: every step / task targets ubuntu-26.04 (and ubuntu-26.04-arm for the arm build), because
 // the engine's steps are Linux-only by design. The SDK is pure python, so the plan test needs nothing else.
-import { plan, core, python } from "easy-action-engine";
+import { plan, core, python, runIfOrchestrated } from "easy-action-engine";
 
-export default plan("gha-runner")
+const p = plan("gha-runner")
   .guest("lint")
     .build()
       .step(core.checkout({ repo: "easydev-org/gha-runner", ref: "main" }))
@@ -35,3 +35,8 @@ export default plan("gha-runner")
   .preset("fast", ["lint", "test"])
   .preset("test", ["lint", "test", "test-arm"])
   .preset("all", ["lint", "test", "test-arm"]);
+
+export default p;
+
+// Drive the plan under the orchestrator (GHA_CONTROL set); no-op for check/plan/local.
+await runIfOrchestrated(p);
