@@ -47,7 +47,7 @@ jobs:
           repository: easydev-org/gha-runner
           path: .sdk
       - name: install httpx for the SDK's OCI client
-        run: python3 -m pip install --quiet httpx
+        run: python3 -m pip install --quiet --break-system-packages httpx || python3 -m pip install --quiet --user httpx
 
       - uses: actions/setup-go@v5
         with: { go-version: 'stable' }
