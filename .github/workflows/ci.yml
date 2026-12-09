@@ -1,0 +1,26 @@
+name: ci
+
+# gha-runner's OWN CI, bootstrapped with the engine it ships: `ci.ts` (an easy-action-engine plan) is run
+# by this repo's reusable orchestrator workflow with `entry: ci.ts`. The orchestrator auto-installs
+# easy-action-engine into the checkout and runs a `.ts` entry via tsx (see orchestrate.yml), so a repo only
+# writes a plan — no hand-rolled jobs, no runner labels in YAML (the OSes live in ci.ts as guests).
+on:
+  push:
+    branches-ignore: ['ci/**']
+  pull_request:
+    branches-ignore: ['ci/**']
+  workflow_dispatch:
+    inputs:
+      targets: { description: "all | fast | test", required: false, default: test }
+
+jobs:
+  ci:
+    uses: easydev-org/gha-runner/.github/workflows/orchestrate.yml@main
+    with:
+      path: .
+      entry: ci.ts
+      targets: ${{ github.event.inputs.targets || 'test' }}
+    secrets: inherit
+    permissions:
+      actions: write
+      contents: read

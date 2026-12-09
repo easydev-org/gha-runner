@@ -178,9 +178,31 @@ jobs:
           cleanup() { curl -s -X POST "$GHA_CONTROL/cancel_all" >/dev/null 2>&1 || true; kill $ORCHD_PID 2>/dev/null || true; exit 143; }
           trap cleanup TERM INT
 
+          # ENTRY LANGUAGE: `.ts` runs on Node via tsx (easy-action-engine); anything else is Python
+          # (the gharunner SDK). The plan/business logic is the same idea — only the client differs.
+          extraRun=()
+          if [ "${ENTRY_PATH%.ts}" != "$ENTRY_PATH" ]; then
+            echo "entry is TypeScript: setting up node + tsx"
+            if ! command -v node >/dev/null 2>&1; then echo "::error::node not found on the runner"; exit 2; fi
+            # tsx lets us run .ts with no build step.
+            npm i -g tsx >/dev/null 2>&1 || true
+            if command -v tsx >/dev/null 2>&1; then extraRun=(tsx); else extraRun=(npx --yes tsx); fi
+            # Make `import { plan, ... } from "easy-action-engine"` resolvable in the caller's folder:
+            # install the engine there if the repo did not already (idempotent, quiet).
+            if [ ! -d "$SRC/node_modules/easy-action-engine" ]; then
+              ( cd "$SRC" && npm install --silent --no-save easy-action-engine@github:easydev-org/easy-action-engine >/dev/null 2>&1 ) \
+                || echo "::warning::could not auto-install easy-action-engine; the repo must depend on it"
+            fi
+          fi
+
           set +e
-          python3 "$ENTRY_PATH"
-          rc=$?
+          if [ "${#extraRun[@]}" -gt 0 ]; then
+            "${extraRun[@]}" "$ENTRY_PATH"
+            rc=$?
+          else
+            python3 "$ENTRY_PATH"
+            rc=$?
+          fi
           # With debug, do NOT cancel_all on failure: a FAILED task's runner was kept alive+idle
           # (debug) and must survive so the user can inspect it. (This only helps in EXTERNAL relay
           # mode: in quick mode this process owns the tunnel, so killing orchd also drops the relay;

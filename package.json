@@ -1,0 +1,15 @@
+{
+  "name": "gha-runner",
+  "private": true,
+  "type": "module",
+  "description": "Runner factory. CI is written as an easy-action-engine plan in ci.ts.",
+  "scripts": {
+    "test": "python3 sdk/gharunner/test_plan.py"
+  },
+  "dependencies": {
+    "easy-action-engine": "github:easydev-org/easy-action-engine"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0"
+  }
+}
